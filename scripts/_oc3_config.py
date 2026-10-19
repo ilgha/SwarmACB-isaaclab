@@ -1,4 +1,4 @@
-"""Resolve strict OC3 campaign settings from existing mini mission configs."""
+"""Resolve strict OC3 campaign settings from OC2 or OC2-mini mission configs."""
 
 from dataclasses import asdict
 import hashlib
@@ -15,6 +15,11 @@ ALLOWED = {
     "name", "missions", "steps_per_mission", "num_envs_per_mission", "rollout_steps",
     "checkpoint_rounds", "keep_checkpoints", "worker_threads", "worker_timeout_s",
     "reward_scales",
+    "library_architecture", "learning",
+}
+LEARNING_DEFAULTS = {
+    "value_normalization": "none", "popart_beta": 0.01, "popart_min_scale": 1.0,
+    "gradient_clipping": "joint", "gradient_diagnostics_interval": 0,
 }
 TASKS = {
     "DirGate": "SwarmACB-DirectionalGate-v0", "XOR": "SwarmACB-XOR-v0",
@@ -33,9 +38,28 @@ def resolve(path, args):
     config = raw["oc3"]
     if set(config) - ALLOWED:
         raise ValueError(f"Unknown OC3 settings: {set(config) - ALLOWED}")
-    required = ALLOWED - {"reward_scales"}
+    required = ALLOWED - {"reward_scales", "library_architecture", "learning"}
     if required - set(config):
         raise ValueError(f"Missing OC3 settings: {required - set(config)}")
+    architecture = config.get("library_architecture", "reactive")
+    if architecture not in ("reactive", "recurrent"):
+        raise ValueError("library_architecture must be reactive or recurrent")
+    overrides = config.get("learning", {})
+    if not isinstance(overrides, dict) or set(overrides) - set(LEARNING_DEFAULTS):
+        raise ValueError("Unknown OC3 learning settings")
+    learning = {**LEARNING_DEFAULTS, **overrides}
+    cli_learning = {name: getattr(args, name, None) for name in ("value_normalization", "gradient_clipping")}
+    learning.update({name: value for name, value in cli_learning.items() if value is not None})
+    if learning["value_normalization"] not in ("none", "popart"):
+        raise ValueError("value_normalization must be none or popart")
+    if learning["gradient_clipping"] not in ("joint", "separate"):
+        raise ValueError("gradient_clipping must be joint or separate")
+    beta, scale, interval = (learning[k] for k in
+                             ("popart_beta", "popart_min_scale", "gradient_diagnostics_interval"))
+    if (type(beta) not in (int, float) or not math.isfinite(beta) or not 0 < beta <= 1
+            or type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0
+            or type(interval) is not int or interval < 0):
+        raise ValueError("Invalid PopArt statistics settings or diagnostic interval")
     missions = config["missions"]
     if not isinstance(missions, dict) or not missions:
         raise ValueError("missions must be a nonempty name-to-config mapping")
@@ -78,8 +102,9 @@ def resolve(path, args):
         source = (path.parent / missions[name]).resolve()
         _, variant, cfg, environment = load(source)
         if (variant != "cyclamen" or cfg.trainer_type != "learned_option_critic"
-                or not cfg.reactive_intra_options or cfg.linear_intra_options or cfg.adaptive_actor_lr):
-            raise ValueError("OC3 requires mini configs with non-adaptive actor LR")
+                or cfg.reactive_intra_options != (architecture == "reactive")
+                or cfg.linear_intra_options or cfg.adaptive_actor_lr):
+            raise ValueError(f"OC3 requires {architecture} OC2 configs with non-adaptive actor LR")
         cfg.seed = args.seed + 1009 * list(missions).index(name)
         cfg.total_timesteps = steps
         cfg.horizon = horizon
@@ -92,6 +117,9 @@ def resolve(path, args):
             raise ValueError(f"Mission {name} must refer to {TASKS[name]}, not {task}")
         environment["num_envs"] = envs
         specs.append({"name": name, "task": task, "environment": environment, "trainer": asdict(cfg)})
+        # Preserve fingerprints for legacy v1 campaigns, whose spec had no learning block.
+        if "learning" in config or architecture == "recurrent" or any(v is not None for v in cli_learning.values()):
+            specs[-1]["learning"] = learning
     # Only task reward scaling, RNG seeds and output paths may differ. This
     # prevents mismatched libraries, optimizers or schedules across workers.
     ignored = {"reward_strength", "seed", "checkpoint_interval", "summary_freq", "log_dir", "checkpoint_dir"}

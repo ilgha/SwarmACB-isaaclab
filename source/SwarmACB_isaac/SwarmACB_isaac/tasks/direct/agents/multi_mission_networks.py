@@ -1,4 +1,4 @@
-"""Mission-independent reactive skills and mission-specific OC controllers.
+"""Mission-independent skills and mission-specific OC controllers.
 
 The actor's legacy module names are retained so exported mission actors can be
 played by the OC2 viewers. Binding shares parameters, not recurrent state.
@@ -18,6 +18,10 @@ LIBRARY_MODULES = (
     "attention_encoder", "attention_head", "option_sensor_encoder", "action_heads",
 )
 LIBRARY_NAMES = (*LIBRARY_MODULES, "log_std")
+RECURRENT_LIBRARY_MODULES = (
+    "manager_encoder", "manager_lstm", *LIBRARY_MODULES,
+    "option_lstm", "option_output_encoder",
+)
 OBSERVATION_CONTRACT = {
     "channels": 24,
     "order": "8_proximity,8_light,3_ground,ztilde,4_rab",
@@ -36,28 +40,34 @@ def make_actor(cfg):
         option_memory_size=cfg.option_memory_size,
         initial_termination_probability=cfg.initial_termination_probability,
         initial_log_std=cfg.initial_log_std,
-        reactive_intra_options=True, linear_intra_options=False,
+        reactive_intra_options=cfg.reactive_intra_options, linear_intra_options=False,
         separate_selector=False, epsilon_greedy_selector=True, squash_actions=False,
     )
 
 
-def is_library_key(key):
-    return key.split(".", 1)[0] in LIBRARY_NAMES
+def is_library_key(key, names=LIBRARY_NAMES):
+    return key.split(".", 1)[0] in names
 
 
 class SharedOptionLibrary(nn.Module):
-    """All trainable parameters on the reactive sensor-to-wheel path."""
+    """All parameters on the sensor-to-wheel path, including recurrent masks."""
 
     def __init__(self, actor: LearnedOptionActor):
         super().__init__()
-        if not actor.reactive_intra_options or actor.linear_intra_options:
-            raise ValueError("OC3 requires OC2-mini reactive motor policies")
-        for name in LIBRARY_MODULES:
+        if actor.linear_intra_options:
+            raise ValueError("OC3 supports full OC2 or OC2-mini, not nano")
+        self.architecture = "reactive" if actor.reactive_intra_options else "recurrent"
+        modules = LIBRARY_MODULES if actor.reactive_intra_options else RECURRENT_LIBRARY_MODULES
+        self.library_names = (*modules, "log_std")
+        for name in modules:
             setattr(self, name, copy.deepcopy(getattr(actor, name)))
         self.log_std = nn.Parameter(actor.log_std.detach().clone())
 
     def bind(self, actor: LearnedOptionActor):
-        for name in LIBRARY_NAMES:
+        expected = "reactive" if actor.reactive_intra_options else "recurrent"
+        if expected != self.architecture:
+            raise ValueError("Library and actor architectures differ")
+        for name in self.library_names:
             setattr(actor, name, getattr(self, name))
 
     def freeze(self):
@@ -72,7 +82,7 @@ class SharedOptionLibrary(nn.Module):
 
 
 class MissionOptionController:
-    """Partition an existing mini actor without changing its forward pass."""
+    """Partition an existing OC2 actor without changing its forward pass."""
 
     def __init__(self, actor, library):
         self.actor = actor
@@ -80,10 +90,12 @@ class MissionOptionController:
         library.bind(actor)
 
     def private_parameters(self):
-        return [p for name, p in self.actor.named_parameters() if not is_library_key(name)]
+        return [p for name, p in self.actor.named_parameters()
+                if not is_library_key(name, self.library.library_names)]
 
     def private_state_dict(self):
-        return {k: v for k, v in self.actor.state_dict().items() if not is_library_key(k)}
+        return {k: v for k, v in self.actor.state_dict().items()
+                if not is_library_key(k, self.library.library_names)}
 
     def load_private_state_dict(self, state):
         expected = self.private_state_dict()
@@ -109,3 +121,20 @@ def average_gradients(library, payloads):
         if any(g.shape != parameter.shape or not torch.isfinite(g).all() for g in gradients):
             raise FloatingPointError(f"Invalid shared gradient for {name}")
         parameter.grad = sum(g.to(parameter.device) for g in gradients) / len(payloads)
+
+
+def gradient_alignment(payloads):
+    """Cosines of shared task gradients, without concatenating large tensors."""
+    result = {}
+    for i, first in enumerate(payloads):
+        first_sq = sum(float(g.double().square().sum()) for g in first.values() if g is not None)
+        result[f"norm/{i}"] = first_sq ** 0.5
+        for j in range(i):
+            second = payloads[j]
+            second_sq = sum(float(g.double().square().sum()) for g in second.values() if g is not None)
+            dot = sum(float(g.double().mul(second[k].double()).sum())
+                      for k, g in first.items() if g is not None and second[k] is not None)
+            # A zero vector has no direction; do not log it as aligned/conflicting.
+            if first_sq > 0 and second_sq > 0:
+                result[f"cosine/{j}/{i}"] = max(-1.0, min(1.0, dot / (first_sq * second_sq) ** 0.5))
+    return result

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import copy
 import random
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from .multi_mission_networks import MissionOptionController, SharedOptionLibrary
+from .mission_value_normalization import MissionValueNormalizer, raw_value_state_dict
 
 
 def cpu_tree(value):
@@ -43,21 +45,31 @@ def restore_rng(state):
 
 
 class MissionLearner:
-    def __init__(self, trainer, library_state, frozen=False):
+    def __init__(self, trainer, library_state, frozen=False, learning=None):
         self.trainer = trainer
         self.frozen = frozen
+        self.learning = learning or {}
+        self.diagnostic_interval = self.learning.get("gradient_diagnostics_interval", 0)
+        self.separate_clipping = self.learning.get("gradient_clipping", "joint") == "separate"
         self.library = SharedOptionLibrary(trainer.actor).to(trainer.device)
         self.library.load_state_dict(library_state, strict=True)
         if frozen:
             self.library.freeze()
         self.controller = MissionOptionController(trainer.actor, self.library)
-        # Reference must be independent, including its library parameters.
-        trainer.reference_actor = copy.deepcopy(trainer.actor).eval().requires_grad_(False)
         self.private_parameters = self.controller.private_parameters()
         trainer.actor_parameters = [p for p in trainer.actor.parameters() if p.requires_grad]
         trainer.actor_optimizer = torch.optim.Adam(
             self.private_parameters, lr=trainer.cfg.actor_lr, eps=trainer.cfg.adam_eps,
         )
+        self.normalizer = None
+        if self.learning.get("value_normalization", "none") == "popart":
+            self.normalizer = MissionValueNormalizer(
+                trainer, self.learning.get("popart_beta", 0.01),
+                self.learning.get("popart_min_scale", 1.0),
+            )
+        trainer.value_normalizer = self.normalizer
+        # Reference must be independent, including its library and PopArt buffers.
+        trainer.reference_actor = copy.deepcopy(trainer.actor).eval().requires_grad_(False)
         self.obs = trainer.env.reset()[0]
         trainer._zero_memories()
         self.version = 0
@@ -68,13 +80,17 @@ class MissionLearner:
         if self.round_active or self.pending or version != self.version:
             raise RuntimeError("Invalid rollout boundary or stale library version")
         t = self.trainer
+        started = time.perf_counter()
         t._apply_schedules()
         before = len(t._completed_episode_returns)
         self.obs = t.collect_rollout(self.obs, rollout_steps=steps)
+        collect_seconds = time.perf_counter() - started
         t._apply_schedules()
         t.buffer.action_advantages[:t.buffer.ptr] = t._normalize(
             t.buffer.action_advantages[:t.buffer.ptr],
         )
+        if self.normalizer is not None:
+            self.normalizer.update(t.buffer.returns[:t.buffer.ptr])
         t.reference_actor.load_state_dict(t.actor.state_dict())
         t.reference_actor.flatten_recurrent_parameters()
         self.round_active = True
@@ -85,6 +101,10 @@ class MissionLearner:
         self.critic_norm_total = 0.0
         self.max_kl = 0.0
         self.round_metrics = self.rollout_metrics()
+        self.round_metrics["timing/collection_seconds"] = collect_seconds
+        self.round_metrics["timing/gradient_seconds"] = 0.0
+        self.round_metrics["timing/commit_seconds"] = 0.0
+        self.diagnose = bool(self.diagnostic_interval and t.update_count % self.diagnostic_interval == 0)
         scores = t._completed_group_rewards[before:]
         returns = t._completed_episode_returns[before:]
         self.round_metrics["episodes"] = len(scores)
@@ -125,18 +145,45 @@ class MissionLearner:
         if not self.round_active or self.pending or version != self.version:
             raise RuntimeError("Stale gradient request or uncommitted minibatch")
         t = self.trainer
+        started = time.perf_counter()
         batch = next(self.batches)
         losses = t._compute_sequence_losses(batch, t.current_eps, t.reference_actor)
         terms, critic_loss = t.loss_objectives(losses)
         actor_loss = sum(terms.values())
         if not torch.isfinite(actor_loss) or not torch.isfinite(critic_loss):
             raise FloatingPointError("Non-finite OC3 objective")
+        diagnostics = {}
+        shared_parameters = [p for p in self.library.parameters() if p.requires_grad]
+        if self.diagnose and self.batch_updates == 0 and shared_parameters:
+            groups = {
+                "wheel_policy": terms["objective_intra_option"],
+                "local_option_value": terms["objective_local_option_value"],
+                "termination": terms["objective_termination"],
+                "attention": terms["objective_attention_diversity"] + terms["objective_attention_temporal"],
+            }
+            for name, objective in groups.items():
+                grads = torch.autograd.grad(objective, shared_parameters, retain_graph=True, allow_unused=True)
+                diagnostics[f"shared_gradient/{name}"] = float(torch.sqrt(sum(
+                    (g.detach().float().square().sum() for g in grads if g is not None),
+                    torch.zeros((), device=t.device),
+                )))
         t.actor.zero_grad(set_to_none=True)
         actor_loss.backward()
-        # Match OC2's per-actor clipping before averaging mission gradients.
-        actor_norm = torch.nn.utils.clip_grad_norm_(
-            t.actor_parameters, t.cfg.actor_max_grad_norm, error_if_nonfinite=True,
-        )
+        if self.separate_clipping:
+            shared_norm = torch.nn.utils.clip_grad_norm_(
+                shared_parameters, t.cfg.actor_max_grad_norm, error_if_nonfinite=True,
+            )
+            private_norm = torch.nn.utils.clip_grad_norm_(
+                self.private_parameters, t.cfg.actor_max_grad_norm, error_if_nonfinite=True,
+            )
+            actor_norm = (shared_norm.square() + private_norm.square()).sqrt()
+            self.totals["shared_gradient/preclip"] = self.totals.get("shared_gradient/preclip", 0.0) + float(shared_norm)
+            self.totals["private_gradient/preclip"] = self.totals.get("private_gradient/preclip", 0.0) + float(private_norm)
+        else:
+            # Legacy mode also supplies exact single-mission OC2 update parity.
+            actor_norm = torch.nn.utils.clip_grad_norm_(
+                t.actor_parameters, t.cfg.actor_max_grad_norm, error_if_nonfinite=True,
+            )
         t.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         critic_norm = torch.nn.utils.clip_grad_norm_(
@@ -151,8 +198,11 @@ class MissionLearner:
         for name, value in {**losses, **terms, "actor_objective": actor_loss, "critic_objective": critic_loss}.items():
             self.totals[name] = self.totals.get(name, 0.0) + float(value.detach())
         self.pending = True
+        self.round_metrics.update(diagnostics)
+        payload = self.library.gradient_payload()
+        self.round_metrics["timing/gradient_seconds"] += time.perf_counter() - started
         return {
-            "version": version, "gradients": self.library.gradient_payload(),
+            "version": version, "gradients": payload,
             "kl": kl, "gradient_norm": float(actor_norm),
             "stop_actor": t.cfg.target_kl > 0 and kl > 1.5 * t.cfg.target_kl,
         }
@@ -161,6 +211,7 @@ class MissionLearner:
         if not self.pending or version != self.version + int(apply_actor):
             raise RuntimeError("Invalid OC3 commit/version")
         t = self.trainer
+        started = time.perf_counter()
         if apply_actor:
             t.actor_optimizer.step()
             self.actor_updates += 1
@@ -172,6 +223,7 @@ class MissionLearner:
         self.version = version
         self.batch_updates += 1
         self.pending = False
+        self.round_metrics["timing/commit_seconds"] += time.perf_counter() - started
 
     def finish(self):
         if not self.round_active or self.pending or not self.actor_updates:
@@ -213,8 +265,14 @@ class MissionLearner:
             ((options != b.termination_options[:n]) & valid).sum() / denom,
         )
         metrics["mean_termination_probability"] = float((b.beta_probs[:n] * valid).sum() / denom)
+        metrics["selection_events"] = float(b.option_masks[:n].sum())
+        if self.normalizer is not None:
+            metrics["normalization/return_mean"] = self.normalizer.mean
+            metrics["normalization/return_scale"] = self.normalizer.scale
         for option in range(b.num_options):
             metrics[f"option_usage/{option}"] = float((options == option).float().mean())
+            metrics[f"option_samples/{option}"] = float((options == option).sum())
+            metrics[f"option_selections/{option}"] = float(((options == option) * b.option_masks[:n]).sum())
             metrics[f"option_std/{option}"] = float(self.library.log_std[option].detach().exp().mean())
         return metrics
 
@@ -229,6 +287,7 @@ class MissionLearner:
             "critic_optimizer": t.critic_optimizer.state_dict(),
             "step": t.global_step, "updates": t.update_count,
             "version": self.version, "rng": rng_state(),
+            "value_normalizer": None if self.normalizer is None else self.normalizer.state_dict(),
         })
 
     def restore(self, state):
@@ -238,6 +297,10 @@ class MissionLearner:
             getattr(t, name).load_state_dict(values, strict=True)
         t.actor_optimizer.load_state_dict(state["actor_optimizer"])
         t.critic_optimizer.load_state_dict(state["critic_optimizer"])
+        if (state.get("value_normalizer") is None) != (self.normalizer is None):
+            raise ValueError("Resume value-normalization mode differs")
+        if self.normalizer is not None:
+            self.normalizer.load_state_dict(state["value_normalizer"])
         t.global_step, t.update_count, self.version = state["step"], state["updates"], state["version"]
         from torch.utils.tensorboard import SummaryWriter
         t.writer.close()
@@ -260,6 +323,11 @@ class MissionLearner:
         data["oc3_inference_export"] = True
         data["oc3_mission"] = mission
         data["option_critic_phase"] = 4 if self.frozen else 3
+        data["oc3_library_architecture"] = self.library.architecture
+        if self.normalizer is not None:
+            for name in ("actor", "team_critic", "action_critic", "option_critic"):
+                data[name] = raw_value_state_dict(data[name])
+            data["oc3_value_normalization"] = "popart_folded_into_raw_heads"
         data.pop("actor_optimizer")
         data.pop("critic_optimizer")
         torch.save(data, temporary)

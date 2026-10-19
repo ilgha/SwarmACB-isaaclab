@@ -1334,35 +1334,35 @@ class LearnedOptionCriticTrainer:
             sequence_length=sequence_length,
         ).squeeze(-1)
 
-        value_loss = trust_region_value_loss(
+        value_loss = self._value_loss(
             new_team_values,
             batch["old_team_values"].reshape(-1),
             flat_returns,
             current_eps,
             flat_loss_mask,
         )
-        local_option_value_loss = trust_region_value_loss(
+        local_option_value_loss = self._value_loss(
             selected_local_option_values,
             batch["old_local_option_values"].reshape(-1),
             flat_returns,
             current_eps,
             flat_loss_mask,
         )
-        action_baseline_loss = trust_region_value_loss(
+        action_baseline_loss = self._value_loss(
             new_action_baselines,
             batch["old_action_baselines"].reshape(-1),
             flat_returns,
             current_eps,
             flat_loss_mask,
         )
-        joint_option_value_loss = trust_region_value_loss(
+        joint_option_value_loss = self._value_loss(
             new_joint_option_values,
             batch["old_joint_option_values"].reshape(-1),
             flat_returns,
             current_eps,
             flat_loss_mask,
         )
-        option_baseline_loss = trust_region_value_loss(
+        option_baseline_loss = self._value_loss(
             new_option_baselines,
             batch["old_option_baselines"].reshape(-1),
             flat_returns,
@@ -1409,10 +1409,12 @@ class LearnedOptionCriticTrainer:
         termination_mask = (1.0 - dones) * loss_mask
         termination_count = termination_mask.sum()
         if termination_count.item() > 0:
+            normalizer = getattr(self, "value_normalizer", None)
+            termination_scale = normalizer.scale if normalizer is not None else 1.0
             termination_loss = termination_objective(
                 next_beta,
-                termination_advantage,
-                self.cfg.termination_penalty,
+                termination_advantage / termination_scale,
+                self.cfg.termination_penalty / termination_scale,
                 termination_mask,
             )
             termination_prior_values = (
@@ -1501,6 +1503,16 @@ class LearnedOptionCriticTrainer:
             "behavior_action_logp_error": behavior_action_logp_error,
             "behavior_option_logp_error": behavior_option_logp_error,
         }
+
+    def _value_loss(self, prediction, old_prediction, target, epsilon, mask):
+        normalizer = getattr(self, "value_normalizer", None)
+        if normalizer is not None:
+            # All three quantities use the SAME rollout-frozen mission statistics.
+            # Value clipping is expressed in normalized units; rollouts stay raw.
+            prediction = normalizer.normalize(prediction)
+            old_prediction = normalizer.normalize(old_prediction)
+            target = normalizer.normalize(target)
+        return trust_region_value_loss(prediction, old_prediction, target, epsilon, mask)
 
     @staticmethod
     def _normalize(values: torch.Tensor) -> torch.Tensor:

@@ -463,7 +463,120 @@ memory independence, config, checkpoint/resume, and counterfactual update tests.
 Lower motor capacity is an experiment, not a guarantee of useful diversity.
 Compare reward and option/termination interventions across seeds against mini.
 
-## OC3: Shared Multimission Options
+## OC3 v2: Full Recurrent Options
+
+Use **`configs/OC3_recurrent_cyclamen.yaml`** for the full-OC2 multimission
+experiment. The older reactive OC3 v1 remains available below; the default CLI
+config is deliberately unchanged, so always specify the new config explicitly.
+This is a fresh campaign, not a continuation of reactive OC3 checkpoints.
+
+### Architecture and Learning
+
+- The entire full-OC2 sensor-to-wheel path is one shared library: recurrent
+  attention context, attention masks, sensor encoder, option LSTM, motor feature
+  encoder, six wheel heads, and six pairs of action standard deviations.
+  The original OC2 widths, recurrent sizes and within-option sharing are retained.
+- Each mission owns its six local option-value heads, six termination heads,
+  and centralized counterfactual critics. No mission ID, reward or global state
+  enters the wheel-policy inputs. Shared weights do not mean shared memory:
+  every robot/environment has its own recurrent state, reset at episode boundaries.
+  As in full OC2, inactive option memories also process the local observations.
+- Per-mission **PopArt** uses one common return mean/scale for all local option
+  values and centralized value/baseline heads. Targets and value clipping are in
+  normalized units during optimization; public predictions, bootstrapping,
+  option selection and reported rewards remain in raw units. Updating statistics
+  compensates affine value-head parameters to preserve raw predictions, and
+  rescales their Adam moments. The statistics are fixed throughout each update.
+- The arrival-state counterfactual termination advantage and termination cost
+  are divided by the same positive mission scale, never centered. The direction
+  of the termination signal is preserved. Wheel advantages retain OC2's existing
+  within-mission normalization. `popart_min_scale: 1.0` prevents amplification
+  of nearly constant/sparse targets; `popart_beta: 0.01` updates once per rollout.
+- Each round uses equal fresh decision samples and equal mission weights.
+  Shared and private actor gradient groups are clipped independently, so a
+  private head cannot determine the library's clipping factor. One coordinator
+  Adam optimizer updates the averaged library gradient. There is no PCGrad,
+  extra diversity reward, forced option balancing, or new termination warmup.
+  AOC attention losses, counterfactual credit and KL stopping remain in place.
+
+The configured budget is **120M robot decisions per mission**: 600M for all five
+missions, or 480M for a four-mission transfer fold. Two environments per mission
+and 500 decisions/environment/round still give 20,000 robot decisions per mission
+per round. Multiple Isaac workers can be expensive; a short execution test does
+not establish learning quality or a speedup. Profile before starting the array.
+
+### Launch and Resume
+
+```bash
+# Resolve all five missions and the full recurrent architecture without Isaac.
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --dry-run
+
+# Two-mission execution test; same library version and equal samples per mission.
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --missions XOR Foraging --steps-per-mission 8000 --rollout-steps 100 --headless --log_dir runs/OC3_recurrent_smoke --checkpoint_dir checkpoints/OC3_recurrent_smoke
+
+# Leave Directional Gate unseen for later frozen-library transfer.
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --exclude DirGate --headless --log_dir runs/OC3_recurrent_without_DirGate --checkpoint_dir checkpoints/OC3_recurrent_without_DirGate
+
+# HPC pilot (one seed), then the ten-seed array. mkdir is needed before sbatch.
+mkdir -p logs
+sbatch --array=0 scripts/hpc/train_oc3_recurrent.slurm DirGate
+# After checking the pilot, launch the remaining seeds:
+sbatch --array=1-9 scripts/hpc/train_oc3_recurrent.slurm DirGate
+# Omit DirGate to train on all five missions (not an unseen-transfer experiment).
+```
+
+The new Slurm script uses the fixed HPC folder for its shared launcher, distinct
+`OC3_cyclamen_v2_recurrent[_without_<mission>]_hpc_<seed>` directories, and
+`--resume-latest`. Resubmitting an unfinished seed restores its latest completed
+round. **Do not run two jobs for the same seed/output directory concurrently.**
+It does not submit continuation jobs automatically. A 72-hour Slurm allocation
+is a wall-time limit, not a guarantee of reaching the configured decision budget.
+Completed campaigns with `oc3_final.pt`, the library and all mission exports exit
+without retraining. Missing final exports are regenerated on resume.
+
+For local resume, repeat the exact command with `--resume-latest`. Budgets,
+mission selection, architecture, device, seed and normalization settings must
+match. Simulator episodes restart; weights, optimizers, PopArt statistics,
+RNG states and counters are restored. `--stop-after-rounds N` provides a clean
+checkpoint boundary for profiling without marking an unfinished run complete.
+
+### Ablations and Transfer
+
+For the single-mission equivalence baseline, select `--missions XOR` (or another
+mission) and add `--value-normalization none --gradient-clipping joint` in new
+output directories. This disables the multi-task normalization/clipping changes.
+Use `--value-normalization popart --gradient-clipping joint` to isolate the
+normalization effect. Compare multiple seeds and equal per-mission budgets before
+claiming a multi-task benefit; also report total experience across all missions.
+
+```bash
+# Freeze every recurrent motor/attention parameter; train only the new task heads/critics.
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --missions DirGate --transfer checkpoints/OC3_recurrent_without_DirGate/option_library.pt --headless --log_dir runs/OC3_recurrent_transfer_DirGate --checkpoint_dir checkpoints/OC3_recurrent_transfer_DirGate
+
+python scripts/validate_oc3_recurrent.py
+tensorboard --logdir runs
+```
+
+Transfer rejects a source-seen mission or a reactive/recurrent architecture
+mismatch. Final mission exports use the existing `play.py` with the matching
+**`configs/OC2_<mission>_cyclamen.yaml`**, not the mini config. PopArt is folded
+into ordinary affine value heads for playback. Resume training only from the
+OC3 bundle, not those inference exports.
+
+In addition to raw rewards and actual option changes, each mission logs return
+normalization statistics, option sample/selection counts, shared/private gradient
+norms, per-objective shared gradients, and collection/update timing. Every ten
+rounds, the first minibatch also logs shared-gradient cosines between missions in
+the `shared` directory. Cosines are measured before the averaged update; zero
+gradients have no cosine. Positive alignment is not evidence of useful skills,
+and negative alignment alone does not prove destructive interference. Assess
+per-mission reward, option-removal interventions and held-out transfer together.
+
+The launcher retains process-isolated learners and synchronous minibatch IPC.
+`Timing/Update And IPC Seconds` makes its cost visible; a centralized GPU learner
+is not silently substituted in this version. Reference: [multi-task PopArt](https://arxiv.org/abs/1809.04474).
+
+## OC3 v1: Reactive Options
 
 OC3 learns **one library of six reactive motor policies** across the selected
 missions. It starts from OC2-mini: shared reactive attention, a one-hidden-layer

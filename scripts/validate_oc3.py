@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class OC3Tests(unittest.TestCase):
+    reactive = True
+
     def setUp(self):
         torch.manual_seed(23)
         self.temp = tempfile.TemporaryDirectory(prefix="oc3_test_")
@@ -34,7 +36,7 @@ class OC3Tests(unittest.TestCase):
             num_options=6, hidden_dim=32, option_hidden_dim=32,
             num_layers=1, option_num_layers=1, memory_size=16, option_memory_size=16,
             critic_hidden_dim=32, critic_num_heads=4, decision_period=1,
-            reactive_intra_options=True, horizon=6, sequence_length=4,
+            reactive_intra_options=self.reactive, horizon=6, sequence_length=4,
             mini_batch_size=32, num_epochs=1, option_epsilon_schedule="constant",
             total_timesteps=1000, fused_optimizer=False, matmul_precision="highest",
             target_kl=0, log_dir=str(Path(self.temp.name) / str(self.created)),

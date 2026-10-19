@@ -1,0 +1,26 @@
+# Full recurrent OC2 shared across missions. Fresh campaign, not a v1 resume.
+oc3:
+  name: OC3_cyclamen_v2_recurrent
+  library_architecture: recurrent
+  missions:
+    DirGate: OC2_DirGate_cyclamen.yaml
+    XOR: OC2_XOR_cyclamen.yaml
+    Homing: OC2_Homing_cyclamen.yaml
+    Foraging: OC2_Foraging_cyclamen.yaml
+    Sheltering: OC2_Sheltering_cyclamen.yaml
+  steps_per_mission: 120000000
+  # Same 20,000 robot decisions/mission/round as v1, with fewer simulator steps.
+  num_envs_per_mission: 2
+  rollout_steps: 500
+  checkpoint_rounds: 10
+  keep_checkpoints: 3
+  worker_threads: 2
+  worker_timeout_s: 1800
+  reward_scales: {}
+  learning:
+    value_normalization: popart
+    popart_beta: 0.01
+    popart_min_scale: 1.0
+    gradient_clipping: separate
+    # Per-objective diagnostics and pairwise task cosines on one batch every 10 rounds.
+    gradient_diagnostics_interval: 10

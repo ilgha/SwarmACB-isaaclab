@@ -164,7 +164,7 @@ def worker_main(connection, spec, library_state, frozen, device, threads, log_pa
         steps = env.unwrapped.max_episode_length
         if steps % cfg.decision_period:
             raise ValueError("Episode length must be divisible by the action decision period")
-        learner = multi.MissionLearner(trainer, library_state, frozen)
+        learner = multi.MissionLearner(trainer, library_state, frozen, spec.get("learning"))
         log.write(f"[OC3] {spec['name']} ready on {device}\n")
         log_thread_resources(log)
         send(connection, {"ready": True})
