@@ -93,6 +93,38 @@ def make_buffer(horizon=16, envs=2, agents=1, options=2, lam=0.95):
 
 
 class ReturnTests(unittest.TestCase):
+    def test_deadline_contract(self):
+        protocol = importlib.import_module("swarmacb_oc2_validation.network_config")
+        for mode in ("interrupted", "terminal"):
+            protocol.validate_episode_clock(1200, 5, mode)
+        for period in (0, -5, 7, 2.5):
+            with self.assertRaises(ValueError):
+                protocol.validate_episode_clock(1200, period, "terminal")
+        with self.assertRaises(ValueError):
+            protocol.validate_episode_clock(1200, 5, "invalid")
+        env = AutoResetEnv()
+        env.cfg.deadline_mode = "terminal"
+        env.episode_length_buf[:] = 3
+        terminated, truncated = env._get_dones()
+        self.assertEqual(terminated["robot_0"].tolist(), [True, False])
+        self.assertFalse(truncated["robot_0"].any())
+
+    def test_reselection_and_episode_starts_are_not_switches(self):
+        def column(*values):
+            return torch.tensor(values)[:, None, None]
+        buffer = SimpleNamespace(
+            ptr=5, options=column(0, 0, 1, 1, 0), termination_options=column(-1, 0, 0, 1, -1),
+            option_masks=column(1, 1, 1, 0, 1),
+        )
+        for learned in (False, True):
+            if learned:
+                buffer.termination_valid = buffer.termination_options >= 0
+                buffer.termination_options.clamp_min_(0)
+            metrics = TRAINING.option_event_metrics(buffer)
+            self.assertAlmostEqual(metrics["switch_rate"], 1 / 3)
+            self.assertAlmostEqual(metrics["termination_event_rate"], 2 / 3)
+            self.assertAlmostEqual(metrics["mean_option_duration"], 5 / 3)
+
     def test_persistent_options_keep_different_values_at_same_state(self):
         buffer = make_buffer()
         buffer.ptr = 16
@@ -285,6 +317,42 @@ class TrainerTests(unittest.TestCase):
                 torch.save(checkpoint, path)
                 with self.assertRaisesRegex(RuntimeError, "fresh training"):
                     trainer.load_checkpoint(path)
+
+    def test_selector_diagnostics_follow_behavior_epsilon_and_winner(self):
+        trainer = self.trainer(options=6)
+        trainer.current_option_epsilon = 0.1
+        def select(winner):
+            with torch.no_grad():
+                for i, head in enumerate(trainer.actor.option_value_heads):
+                    head.weight.zero_()
+                    head.bias.fill_(float(i == winner))
+            return trainer.actor.option_dist(torch.eye(6)[winner], 0.1)
+
+        old = select(0)
+        trainer.reference_actor.load_state_dict(trainer.actor.state_dict())
+        trainer.collect_rollout(trainer.env.reset()[0], rollout_steps=3)
+        trainer.current_option_epsilon = 1.0
+        new = select(1)
+        batch = next(trainer.buffer.get_sequence_batches(3, 120))
+        losses = trainer._compute_sequence_losses(batch, trainer.current_eps, trainer.reference_actor)
+        torch.testing.assert_close(losses["option_approx_kl"], torch.distributions.kl_divergence(old, new))
+        self.assertAlmostEqual(losses["option_flip_rate"].item(), 1, places=5)
+        self.assertLess(losses["behavior_option_logp_error"].item(), 1e-5)
+        self.assertLess(losses["mean_beta_change"].item(), 1e-5)
+
+    def test_resume_refreshes_before_collection_and_rejects_protocol_changes(self):
+        trainer = self.trainer()
+        trainer.global_step = 500
+        trainer._apply_schedules()
+        expected = trainer.current_option_epsilon
+        path = Path(self.temp.name) / "resume.pt"
+        trainer.save_checkpoint(path)
+        trainer.current_option_epsilon = 0.123
+        trainer.load_checkpoint(path)
+        self.assertEqual(trainer.current_option_epsilon, expected)
+        trainer.env.cfg.deadline_mode = "terminal"
+        with self.assertRaisesRegex(ValueError, "deadline_mode"):
+            trainer.load_checkpoint(path)
 
     def test_terminal_sensor_capture_is_opt_in(self):
         env = AutoResetEnv()

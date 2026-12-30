@@ -4,6 +4,8 @@ set -euo pipefail
 CONFIG_PATH="${1:?Usage: run_training_common.sh CONFIG_PATH RUN_NAME}"
 RUN_NAME="${2:?Usage: run_training_common.sh CONFIG_PATH RUN_NAME}"
 TRAIN_SCRIPT="${3:-scripts/train.py}"
+# Keep the corrected geometry/reset protocol out of historical run directories.
+RUN_NAME="${RUN_NAME}_p6"
 TRAIN_ARGS=("${@:4}")
 
 PROJECT_DIR="${PROJECT_DIR:-/home/ulb/iridia_robo/igharbi/SwarmACB-isaaclab}"
@@ -64,6 +66,7 @@ APPTAINER_ARGS=(
     --env "SWARM_CHECKPOINT_DIR=$CHECKPOINT_DIR"
     --env "SWARM_SEED=$RUN_SUFFIX"
     --env "SWARM_TRAIN_SCRIPT=$TRAIN_SCRIPT"
+    --env "SWARM_REVISION=$(git -C "$PROJECT_DIR" rev-parse HEAD 2>/dev/null || true)"
 )
 
 if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then

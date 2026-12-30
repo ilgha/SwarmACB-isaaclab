@@ -34,7 +34,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from .poca_networks import Actor, DiscreteActor, RecurrentDiscreteActor, POCACritic
 from .poca_buffer import POCARolloutBuffer
-from .network_config import PAPER_PARITY_VERSION
+from .network_config import PAPER_PARITY_VERSION, check_resume_protocol, training_protocol
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -88,6 +88,7 @@ class POCAConfig:
     critic_hidden_dim: int = 128
     critic_num_layers: int = 2
     critic_num_heads: int = 4
+    critic_profile: str = "unity"
     recurrent: bool = False
     memory_size: int = 128
     sequence_length: int = 128
@@ -140,6 +141,23 @@ class PolynomialDecay:
 # ──────────────────────────────────────────────────────────────────────
 #  Trust-region loss functions  (matching ML-Agents ModelUtils)
 # ──────────────────────────────────────────────────────────────────────
+
+def option_event_metrics(buffer) -> dict[str, float]:
+    """Rates exclude first choices. Segment lengths are censored at rollout edges."""
+    n = buffer.ptr
+    old, new = buffer.termination_options[:n], buffer.options[:n]
+    valid = buffer.termination_valid[:n].bool() if hasattr(buffer, "termination_valid") else old >= 0
+    events = buffer.option_masks[:n].bool() & valid
+    changed = (new != old) & valid
+    starts = changed | ~valid
+    starts[0] = True
+    count = valid.sum().clamp_min(1)
+    return {
+        "switch_rate": (changed.sum() / count).item(),
+        "termination_event_rate": (events.sum() / count).item(),
+        "mean_option_duration": new.numel() / starts.sum().item(),
+    }
+
 
 def trust_region_value_loss(
     values: torch.Tensor,
@@ -200,6 +218,7 @@ class POCATrainer:
 
     def __init__(self, env, cfg: POCAConfig | None = None):
         self.env = env
+        self.batched_lstm = False
         self.cfg = cfg or POCAConfig()
         self.unwrapped = env.unwrapped
         self.device = self.unwrapped.device
@@ -236,6 +255,11 @@ class POCATrainer:
         c = self.cfg
         self.decision_period = c.decision_period
         self.recurrent = bool(getattr(c, "recurrent", False))
+        if c.critic_profile not in ("unity", "paper"):
+            raise ValueError(f"Unknown POCA critic profile: {c.critic_profile}")
+        if c.critic_profile == "paper":
+            c.critic_hidden_dim, c.critic_num_layers, c.critic_num_heads = 128, 2, 4
+        self.recurrent_critic = self.recurrent and c.critic_profile == "unity"
         if self.recurrent and not self.discrete:
             raise ValueError("Recurrent POCA actor is only implemented for discrete actions")
 
@@ -250,11 +274,12 @@ class POCATrainer:
               f"decision_period={self.decision_period}")
         print("[POCA] Actor uses local obs only; Critic uses 5D polar state")
         if self.recurrent:
-            print(f"[POCA] Recurrent actor + critic: LSTM units={c.memory_size // 2}  "
+            print(f"[POCA] Recurrent actor: LSTM units={c.memory_size // 2}  "
                   f"memory_vector={c.memory_size}  "
                   f"sequence_length={c.sequence_length}")
         print(f"[POCA] Centralized RSA critic: hidden={c.critic_hidden_dim}  "
-              f"layers={c.critic_num_layers}  heads={c.critic_num_heads}")
+              f"layers={c.critic_num_layers}  heads={c.critic_num_heads}  "
+              f"profile={c.critic_profile}  recurrent={self.recurrent_critic}")
 
         if self.discrete:
             if self.recurrent:
@@ -286,10 +311,11 @@ class POCATrainer:
         self.critic = POCACritic(
             self.state_dim, self.act_dim_critic, self.num_agents,
             c.critic_hidden_dim, c.critic_num_heads, c.critic_num_layers,
-            memory_size=c.memory_size if self.recurrent else 0,
+            memory_size=c.memory_size if self.recurrent_critic else 0,
+            paper_profile=c.critic_profile == "paper",
         ).to(self.device)
 
-        if self.recurrent:
+        if self.recurrent_critic:
             self.critic_memory_h, self.critic_memory_c = self.critic.initial_state(
                 self.num_envs, self.device,
             )
@@ -346,7 +372,7 @@ class POCATrainer:
             act_dim=self.act_dim,
             state_dim=self.state_dim,
             memory_size=self.actor.hidden_size if self.recurrent else 0,
-            critic_memory_size=self.critic.hidden_size if self.recurrent else 0,
+            critic_memory_size=self.critic.hidden_size if self.recurrent_critic else 0,
             gamma=c.gamma,
             lam=c.lam,
             device=self.device,
@@ -512,7 +538,7 @@ class POCATrainer:
 
             # ── baselines: counterfactual b_i — also uses STATE ───
             critic_actions = self._encode_actions_for_critic(all_actions)
-            if self.recurrent:
+            if self.recurrent_critic:
                 critic_memory_h = self.critic_memory_h.squeeze(0).clone()
                 critic_memory_c = self.critic_memory_c.squeeze(0).clone()
                 baseline_memory_h = self.baseline_memory_h.squeeze(0).view(
@@ -572,15 +598,16 @@ class POCATrainer:
                     last_timeout, truncated_dict[agents[0]].float(),
                 )
 
-            terminal_state = self.unwrapped.completed_terminal_critic_state
-            if self.recurrent:
-                timeout_value = self.critic.critic_pass(
-                    terminal_state,
-                    (self.critic_memory_h, self.critic_memory_c),
-                ).squeeze(-1)
-            else:
-                timeout_value = self.critic.critic_pass(terminal_state).squeeze(-1)
-            timeout_value = timeout_value * last_timeout
+            timeout_value = torch.zeros_like(last_timeout)
+            if last_timeout.any():
+                terminal_state = self.unwrapped.completed_terminal_critic_state
+                if self.recurrent_critic:
+                    timeout_value = self.critic.critic_pass(
+                        terminal_state, (self.critic_memory_h, self.critic_memory_c),
+                    ).squeeze(-1)
+                else:
+                    timeout_value = self.critic.critic_pass(terminal_state).squeeze(-1)
+                timeout_value = timeout_value * last_timeout
 
             # ── store ONE transition per decision ─────────────────
             self.buffer.add(
@@ -627,17 +654,18 @@ class POCATrainer:
                 ).reshape(-1)
                 self.actor_memory_h[:, done_agents, :] = 0.0
                 self.actor_memory_c[:, done_agents, :] = 0.0
-                self.critic_memory_h[:, done_mask, :] = 0.0
-                self.critic_memory_c[:, done_mask, :] = 0.0
-                self.baseline_memory_h[:, done_agents, :] = 0.0
-                self.baseline_memory_c[:, done_agents, :] = 0.0
+                if self.recurrent_critic:
+                    self.critic_memory_h[:, done_mask, :] = 0.0
+                    self.critic_memory_c[:, done_mask, :] = 0.0
+                    self.baseline_memory_h[:, done_agents, :] = 0.0
+                    self.baseline_memory_c[:, done_agents, :] = 0.0
 
             # Count agent-decisions (matching ML-Agents max_steps)
             self.global_step += self.num_envs * self.num_agents
 
         # ── bootstrap V for lambda-return (uses 5D STATE) ─────────
         last_state = self.unwrapped.get_critic_state()                # (E, N, 5)
-        if self.recurrent:
+        if self.recurrent_critic:
             last_tv = self.critic.critic_pass(
                 last_state,
                 (self.critic_memory_h, self.critic_memory_c),
@@ -708,19 +736,23 @@ class POCATrainer:
         h0 = batch["memory_h"].unsqueeze(0).detach()
         c0 = batch["memory_c"].unsqueeze(0).detach()
         state = (h0, c0)
-        logps = []
-        ents = []
-        for t in range(L):
-            logits, state = self.actor.step(obs[:, t], state)
-            dist = torch.distributions.Categorical(logits=logits)
-            act_t = actions[:, t].squeeze(-1).long()
-            logps.append(dist.log_prob(act_t).unsqueeze(-1))
-            ents.append(dist.entropy())
-            if t < L - 1:
-                keep = (1.0 - batch["dones"][:, t]).view(1, B, 1)
-                state = (state[0] * keep, state[1] * keep)
-        logp_seq = torch.stack(logps, dim=1)
-        ent_seq = torch.stack(ents, dim=1)
+        # The sampler splits at every reset. Only masked padding can follow a terminal.
+        if self.batched_lstm:
+            logp_seq, ent_seq = self.actor.evaluate_sequence(obs, actions, state)
+        else:
+            logps = []
+            ents = []
+            for t in range(L):
+                logits, state = self.actor.step(obs[:, t], state)
+                dist = torch.distributions.Categorical(logits=logits)
+                act_t = actions[:, t].squeeze(-1).long()
+                logps.append(dist.log_prob(act_t).unsqueeze(-1))
+                ents.append(dist.entropy())
+                if t < L - 1:
+                    keep = (1.0 - batch["dones"][:, t]).view(1, B, 1)
+                    state = (state[0] * keep, state[1] * keep)
+            logp_seq = torch.stack(logps, dim=1)
+            ent_seq = torch.stack(ents, dim=1)
 
         policy_loss = trust_region_policy_loss(
             advantages.unsqueeze(-1).reshape(-1, 1),
@@ -746,7 +778,7 @@ class POCATrainer:
             (
                 batch["critic_memory_h"].unsqueeze(0).detach(),
                 batch["critic_memory_c"].unsqueeze(0).detach(),
-            ),
+            ) if self.recurrent_critic else None,
             sequence_length=L,
         ).squeeze(-1)
         new_bl = self.critic.focal_baselines(
@@ -756,7 +788,7 @@ class POCATrainer:
             (
                 batch["baseline_memory_h"].unsqueeze(0).detach(),
                 batch["baseline_memory_c"].unsqueeze(0).detach(),
-            ),
+            ) if self.recurrent_critic else None,
             sequence_length=L,
         ).squeeze(-1)
 
@@ -857,6 +889,7 @@ class POCATrainer:
 
     def train(self):
         start_time = time.time()
+        start_step = self.global_step
         obs_dict, _ = self.env.reset()
 
         ckpt_dir = Path(self.cfg.checkpoint_dir)
@@ -913,7 +946,7 @@ class POCATrainer:
             # 3. progress bar
             step_delta = self.global_step - prev_step
             elapsed = time.time() - start_time
-            sps = self.global_step / elapsed if elapsed > 0 else 0
+            sps = (self.global_step - start_step) / elapsed if elapsed > 0 else 0
 
             pbar.update(min(step_delta, max(0, self.cfg.total_timesteps - pbar.n)))
             pbar.set_postfix(
@@ -1046,8 +1079,8 @@ class POCATrainer:
         self.writer.close()
         self.save_checkpoint(ckpt_dir / "poca_final.pt")
         elapsed = time.time() - start_time
-        print(f"[POCA] Done - {self.global_step:,} steps in {elapsed:.0f}s "
-              f"({self.global_step / elapsed:.0f} SPS)")
+        print(f"[POCA] Done - {self.global_step - start_step:,} new steps in {elapsed:.0f}s "
+              f"({(self.global_step - start_step) / elapsed:.0f} SPS)")
 
     # ──────────────────────────────────────────────────────────────
     #  Checkpointing
@@ -1056,6 +1089,9 @@ class POCATrainer:
     def save_checkpoint(self, path):
         torch.save({
             "paper_parity_version": PAPER_PARITY_VERSION,
+            "trainer_type": "poca",
+            "variant": self.unwrapped.cfg.variant,
+            "protocol": training_protocol(self.env, self.cfg),
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
             "optimizer": self.optimizer.state_dict(),
@@ -1092,6 +1128,7 @@ class POCATrainer:
                 "or training semantics may differ. Use it only for legacy evaluation "
                 "and start paper-parity training fresh."
             )
+        check_resume_protocol(ckpt, self.env, self.cfg)
         try:
             self.actor.load_state_dict(ckpt["actor"])
             self.critic.load_state_dict(ckpt["critic"])
@@ -1103,6 +1140,10 @@ class POCATrainer:
                 "fresh after the fixed-critic revision."
             ) from exc
         self.global_step = ckpt["global_step"]
+        if self.cfg.summary_freq > 0:
+            self._next_summary_step = (self.global_step // self.cfg.summary_freq + 1) * self.cfg.summary_freq
+        if self.cfg.checkpoint_interval > 0:
+            self._next_checkpoint_step = (self.global_step // self.cfg.checkpoint_interval + 1) * self.cfg.checkpoint_interval
         self.update_count = ckpt["update_count"]
         print(f"[POCA] Loaded <- {path}  (step {self.global_step})")
 

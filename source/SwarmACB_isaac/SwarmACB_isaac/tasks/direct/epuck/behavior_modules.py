@@ -128,6 +128,9 @@ class BehaviorModules:
 
         # State will be initialized on first use
         self._initialized = False
+        self.evaluation_replicas = None
+        self.turn_generator = None
+        self._scenario_turns = None
 
     def init_state(self, E: int, N: int):
         """Initialize all state machines for E envs × N agents.
@@ -206,9 +209,16 @@ class BehaviorModules:
             previous_right = right
 
         # Compute wheel velocities for all modules, then scatter by mask
+        if self.evaluation_replicas:
+            # Draw per tick even if no robot turns. Triggering one behavior
+            # must not advance another controller's stream of random turns.
+            self._scenario_turns = torch.randint(
+                self._turn_range_lo, self._turn_range_hi,
+                (3, self.evaluation_replicas, N), generator=self.turn_generator, device=device,
+            ).repeat(1, E // self.evaluation_replicas, 1)
         for mod_id in range(6):
             mask = (module_ids == mod_id)
-            if not mask.any():
+            if self._scenario_turns is None and not mask.any():
                 continue
 
             if mod_id == BehaviorID.EXPLORATION:
@@ -241,6 +251,19 @@ class BehaviorModules:
         return left, right
 
     # ── Individual module implementations ─────────────────────────
+
+    def prepare_graph_turns(self, turns, module_ids, prox_value, prox_angle):
+        """Preserve dispatch's conditional RNG draws in order, with one host check."""
+        obstacle = self._is_obstacle_in_front(prox_value, prox_angle)
+        needed = torch.stack((
+            (module_ids == BehaviorID.EXPLORATION) & (self._explore_state == 0),
+            (module_ids == BehaviorID.PHOTOTAXIS) & ~self._photo_avoiding,
+            (module_ids == BehaviorID.ANTI_PHOTOTAXIS) & ~self._antiphoto_avoiding,
+        )) & obstacle
+        for i, draw in enumerate(needed.flatten(1).any(dim=1).tolist()):
+            if draw:
+                torch.randint(self._turn_range_lo, self._turn_range_hi, module_ids.shape,
+                              device=module_ids.device, out=turns[i])
 
     def _is_obstacle_in_front(
         self,
@@ -296,10 +319,10 @@ class BehaviorModules:
         was_avoiding = (state == 1) & active_mask
         trigger = walking & self._is_obstacle_in_front(prox_value, prox_angle)
 
-        if trigger.any():
+        if self._scenario_turns is not None or trigger.any():
             new_dir = self._get_turn_direction(prox_angle)
             adir = torch.where(trigger, new_dir, adir)
-            dur = torch.randint(
+            dur = self._scenario_turns[0] if self._scenario_turns is not None else torch.randint(
                 self._turn_range_lo, self._turn_range_hi,
                 (E, N), device=device, dtype=torch.long,
             )
@@ -369,6 +392,7 @@ class BehaviorModules:
         E, N = prox_value.shape
         device = prox_value.device
 
+        stream = 1 if avoiding is self._photo_avoiding else 2
         # --- Currently avoiding: decrement steps ---
         was_avoiding = avoiding & active_mask
         turn_steps = torch.where(was_avoiding, turn_steps - 1, turn_steps)
@@ -380,10 +404,10 @@ class BehaviorModules:
         obstacle = self._is_obstacle_in_front(prox_value, prox_angle)
         trigger = not_avoiding & obstacle
 
-        if trigger.any():
+        if self._scenario_turns is not None or trigger.any():
             new_dir = self._get_turn_direction(prox_angle)
             turn_dir = torch.where(trigger, new_dir, turn_dir)
-            dur = torch.randint(
+            dur = self._scenario_turns[stream] if self._scenario_turns is not None else torch.randint(
                 self._turn_range_lo, self._turn_range_hi,
                 (E, N), device=device, dtype=torch.long,
             )

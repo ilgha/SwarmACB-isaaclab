@@ -65,6 +65,8 @@ class EpuckSensors:
         self.prox_range = prox_range
         self.rab_range = rab_range
         self.rab_loss_probability = rab_loss_probability
+        self.evaluation_replicas = None
+        self.packet_generator = None
         self.light_threshold = light_threshold
         self.light_intensity = light_intensity
         self.alpha_rab = alpha_rab
@@ -202,7 +204,7 @@ class EpuckSensors:
         device = origins.device
 
         # Build segment tensor (S, 4): [ax, ay, bx, by]
-        seg_t = torch.tensor(segments, dtype=torch.float32, device=device)  # (S, 4)
+        seg_t = torch.as_tensor(segments, dtype=torch.float32, device=device)  # (S, 4)
         seg_ax = seg_t[:, 0].view(1, 1, S, 1)  # (1, 1, S, 1)
         seg_ay = seg_t[:, 1].view(1, 1, S, 1)
         seg_bx = seg_t[:, 2].view(1, 1, S, 1)
@@ -417,7 +419,12 @@ class EpuckSensors:
             in_range = in_range & has_los
 
         if self.rab_loss_probability > 0.0:
-            keep_packet = torch.rand(E, N, N, device=device) >= self.rab_loss_probability
+            scenarios = self.evaluation_replicas or E
+            keep_packet = torch.rand(
+                scenarios, N, N, device=device, generator=self.packet_generator,
+            ) >= self.rab_loss_probability
+            if scenarios != E:
+                keep_packet = keep_packet.repeat(E // scenarios, 1, 1)
             in_range = in_range & keep_packet
 
         # Neighbor count
@@ -471,7 +478,7 @@ class EpuckSensors:
         if len(segments) == 0:
             return torch.ones_like(dist, dtype=torch.bool)
 
-        seg_t = torch.tensor(segments, dtype=torch.float32, device=origins.device)
+        seg_t = torch.as_tensor(segments, dtype=torch.float32, device=origins.device)
         ax = seg_t[:, 0].view(1, 1, 1, -1)
         ay = seg_t[:, 1].view(1, 1, 1, -1)
         bx = seg_t[:, 2].view(1, 1, 1, -1)

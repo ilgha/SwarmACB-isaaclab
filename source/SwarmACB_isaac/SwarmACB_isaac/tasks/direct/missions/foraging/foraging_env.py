@@ -101,15 +101,18 @@ class ForagingEnv(DirectionalGateEnv):
         )
         li_cfg.func("/World/Arena/LightIndicator", li_cfg, translation=(lx, ly, 0.04))
 
+    def _zone_coordinates(self):
+        return self.cfg.food_centers
+
     def _food_ground_membership(self, pos: torch.Tensor) -> torch.Tensor:
         """Circular black floor patches seen by the Unity ground sensor."""
-        centers = torch.tensor(self.cfg.food_centers, dtype=pos.dtype, device=pos.device)
+        centers = self._zone_centers
         diff = pos.unsqueeze(2) - centers.view(1, 1, 2, 2)
         return (diff * diff).sum(dim=-1) <= self.cfg.food_radius ** 2
 
     def _food_reward_membership(self, pos: torch.Tensor) -> torch.Tensor:
         """Unity ForagingEnvController's axis-aligned pickup test."""
-        centers = torch.tensor(self.cfg.food_centers, dtype=pos.dtype, device=pos.device)
+        centers = self._zone_centers
         diff = (pos.unsqueeze(2) - centers.view(1, 1, 2, 2)).abs()
         return (diff <= self.cfg.food_radius).all(dim=-1)
 

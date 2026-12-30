@@ -4,6 +4,7 @@
 import multiprocessing as mp
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +23,16 @@ def report_thread_environment(connection):
     connection.close()
 
 
+def simulate_launcher_restore(log_path):
+    log = open(log_path, "a", encoding="utf-8", buffering=1)
+    runtime.redirect_worker_output(log)
+    # Simulate the stream restoration done by Isaac Lab after app startup.
+    sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+    print("environment ready", flush=True)
+    print("diagnostic", file=sys.stderr, flush=True)
+    os.write(1, b"native output\n")
+
+
 class WorkerDiagnosticsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="oc3_runtime_test_")
@@ -33,6 +44,20 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.worker.log_path = str(Path(self.temp.name) / "worker.log")
         self.worker.process = mock.Mock(pid=123, exitcode=23)
         self.worker.connection = mock.Mock()
+
+    def test_launcher_restore_stays_in_worker_log(self):
+        process = mp.get_context("spawn").Process(
+            target=simulate_launcher_restore, args=(self.worker.log_path,),
+        )
+        process.start()
+        process.join(15)
+        if process.is_alive():
+            process.kill()
+            process.join()
+            self.fail("Worker did not exit")
+        self.assertEqual(process.exitcode, 0)
+        lines = Path(self.worker.log_path).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, ["environment ready", "diagnostic", "native output"])
 
     def test_abrupt_process_exit_includes_code_phase_and_log(self):
         context = mp.get_context("spawn")

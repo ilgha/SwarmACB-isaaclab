@@ -16,6 +16,7 @@ import torch
 
 from .multi_mission_networks import MissionOptionController, SharedOptionLibrary
 from .mission_value_normalization import MissionValueNormalizer, raw_value_state_dict
+from .meta_schedule import MetaSchedule
 
 
 def cpu_tree(value):
@@ -45,9 +46,13 @@ def restore_rng(state):
 
 
 class MissionLearner:
-    def __init__(self, trainer, library_state, frozen=False, learning=None):
+    def __init__(self, trainer, library_state, frozen=False, learning=None, meta=None):
         self.trainer = trainer
         self.frozen = frozen
+        self.meta = MetaSchedule(**meta) if meta else None
+        if bool(self.meta) != trainer.actor.private_manager:
+            raise ValueError("OC4 requires both a private manager and a meta schedule")
+        self.prefix = "OC4" if self.meta else "OC3"
         self.learning = learning or {}
         self.diagnostic_interval = self.learning.get("gradient_diagnostics_interval", 0)
         self.separate_clipping = self.learning.get("gradient_clipping", "joint") == "separate"
@@ -55,6 +60,13 @@ class MissionLearner:
         self.library.load_state_dict(library_state, strict=True)
         if frozen:
             self.library.freeze()
+        self.version = 0
+        self.pending = False
+        self.round_active = False
+        self._bind_task()
+
+    def _bind_task(self):
+        trainer = self.trainer
         self.controller = MissionOptionController(trainer.actor, self.library)
         self.private_parameters = self.controller.private_parameters()
         trainer.actor_parameters = [p for p in trainer.actor.parameters() if p.requires_grad]
@@ -72,23 +84,40 @@ class MissionLearner:
         trainer.reference_actor = copy.deepcopy(trainer.actor).eval().requires_grad_(False)
         self.obs = trainer.env.reset()[0]
         trainer._zero_memories()
-        self.version = 0
-        self.pending = False
-        self.round_active = False
+        trainer._episode_reward_acc.zero_()
+        trainer._episode_step_count.zero_()
+        trainer.buffer.reset()
+
+    def _begin_meta_round(self):
+        t = self.trainer
+        if self.meta.reset_due(t.update_count):
+            # Keep the library object and synchronized version. Discard all
+            # task parameters, Adam moments, PopArt statistics and histories.
+            t._initialize_models(True, self.meta.fixed_option_steps)
+            self._bind_task()
+        warmup = self.meta.warmup(t.update_count)
+        self.library.zero_grad(set_to_none=True)
+        self.library.requires_grad_(not warmup)
+        t.actor_parameters = [p for p in t.actor.parameters() if p.requires_grad]
+        cycle_steps = self.meta.rounds * t.cfg.horizon * t.num_envs * t.num_agents
+        if t.option_epsilon_schedule:
+            t.option_epsilon_schedule.max_step = max(1, int(cycle_steps * t.cfg.option_epsilon_decay_fraction))
+        return (t.update_count // self.meta.rounds) * cycle_steps
 
     def collect(self, steps, version):
         if self.round_active or self.pending or version != self.version:
             raise RuntimeError("Invalid rollout boundary or stale library version")
         t = self.trainer
         started = time.perf_counter()
-        t._apply_schedules()
+        offset = self._begin_meta_round() if self.meta and not self.frozen else 0
+        t._apply_schedules(t.global_step - offset)
+        library_lr = t.actor_lr_schedule.get(t.global_step) if t.actor_lr_schedule else t.cfg.actor_lr
         before = len(t._completed_episode_returns)
         self.obs = t.collect_rollout(self.obs, rollout_steps=steps)
         collect_seconds = time.perf_counter() - started
-        t._apply_schedules()
-        t.buffer.action_advantages[:t.buffer.ptr] = t._normalize(
-            t.buffer.action_advantages[:t.buffer.ptr],
-        )
+        if not self.meta:
+            t._apply_schedules()
+        t.normalize_advantages()
         if self.normalizer is not None:
             self.normalizer.update(t.buffer.returns[:t.buffer.ptr])
         t.reference_actor.load_state_dict(t.actor.state_dict())
@@ -101,6 +130,14 @@ class MissionLearner:
         self.critic_norm_total = 0.0
         self.max_kl = 0.0
         self.round_metrics = self.rollout_metrics()
+        if self.meta:
+            self.round_metrics.update({
+                "cycle": 1 if self.frozen else 1 + t.update_count // self.meta.rounds,
+                "cycle_step": t.global_step - offset,
+                "warmup": int(not self.frozen and self.meta.warmup(t.update_count)),
+                "library_frozen": int(not self.library.log_std.requires_grad),
+                "rollout_epsilon": t.rollout_epsilon,
+            })
         self.round_metrics["timing/collection_seconds"] = collect_seconds
         self.round_metrics["timing/gradient_seconds"] = 0.0
         self.round_metrics["timing/commit_seconds"] = 0.0
@@ -117,6 +154,7 @@ class MissionLearner:
         return {
             "batches": self.batch_count(), "step": t.global_step,
             "actor_lr": t.current_actor_lr, "metrics": self.round_metrics,
+            "library_lr": library_lr,
         }
 
     def batch_count(self):
@@ -157,11 +195,15 @@ class MissionLearner:
         if self.diagnose and self.batch_updates == 0 and shared_parameters:
             groups = {
                 "wheel_policy": terms["objective_intra_option"],
-                "local_option_value": terms["objective_local_option_value"],
+                **({"selector": terms["objective_selector"]} if t.actor.ppo_selector else
+                   {"local_option_value": terms["objective_local_option_value"]}),
                 "termination": terms["objective_termination"],
                 "attention": terms["objective_attention_diversity"] + terms["objective_attention_temporal"],
             }
             for name, objective in groups.items():
+                if not objective.requires_grad:
+                    diagnostics[f"shared_gradient/{name}"] = 0.0
+                    continue
                 grads = torch.autograd.grad(objective, shared_parameters, retain_graph=True, allow_unused=True)
                 diagnostics[f"shared_gradient/{name}"] = float(torch.sqrt(sum(
                     (g.detach().float().square().sum() for g in grads if g is not None),
@@ -189,7 +231,10 @@ class MissionLearner:
         critic_norm = torch.nn.utils.clip_grad_norm_(
             t.critic_parameters, t.cfg.max_grad_norm, error_if_nonfinite=True,
         )
-        kl = max(losses["action_approx_kl"].item(), losses["option_approx_kl"].item())
+        kl = losses["action_approx_kl"].item()
+        if t.actor.ppo_selector:
+            # The frozen wheel policy has zero KL even if the manager moves too far.
+            kl = max(kl, losses["option_approx_kl"].item())
         if self.batch_updates == 0 and kl > 1e-6:
             raise RuntimeError(f"OC3 update-start reference mismatch: KL={kl}")
         self.max_kl = max(self.max_kl, kl)
@@ -216,7 +261,10 @@ class MissionLearner:
             t.actor_optimizer.step()
             self.actor_updates += 1
         t.critic_optimizer.step()
-        self.library.load_state_dict(library_state, strict=True)
+        if library_state is not None:
+            self.library.load_state_dict(library_state, strict=True)
+        elif self.library.log_std.requires_grad:
+            raise RuntimeError("Missing updated weights for a trainable library")
         for module in (t.actor, t.team_critic, t.action_critic, t.option_critic):
             if any(not torch.isfinite(p).all() for p in module.parameters()):
                 raise FloatingPointError("Non-finite OC3 parameter after update")
@@ -231,6 +279,11 @@ class MissionLearner:
         t = self.trainer
         t.update_count += 1
         metrics = {key: value / self.batch_updates for key, value in self.totals.items()}
+        if t.actor.ppo_selector:
+            metrics["selector_logit_spread"] = metrics.pop("option_value_spread")
+            for name in ("local_option_value_mean", "local_option_value_loss", "objective_local_option_value"):
+                metrics.pop(name)
+            metrics["selector_entropy_coef"] = t.current_beta
         metrics.update(self.round_metrics)
         metrics.update({
             "actor_updates": self.actor_updates, "critic_updates": self.batch_updates,
@@ -240,7 +293,7 @@ class MissionLearner:
             "option_epsilon": t.current_option_epsilon,
         })
         for name, value in metrics.items():
-            t.writer.add_scalar(f"OC3/{name}", value, t.global_step)
+            t.writer.add_scalar(f"{self.prefix}/{name}", value, t.global_step)
         if "episode_return" in metrics:
             t.writer.add_scalar("Environment/Cumulative Reward", metrics["episode_return"], t.global_step)
             t.writer.add_scalar("Environment/Episode Length", metrics["episode_length"], t.global_step)
@@ -266,6 +319,8 @@ class MissionLearner:
         )
         metrics["mean_termination_probability"] = float((b.beta_probs[:n] * valid).sum() / denom)
         metrics["selection_events"] = float(b.option_masks[:n].sum())
+        counts = torch.bincount(options.reshape(-1), minlength=b.num_options).float()
+        metrics["effective_executed_options"] = float(torch.distributions.Categorical(probs=counts).entropy().exp())
         if self.normalizer is not None:
             metrics["normalization/return_mean"] = self.normalizer.mean
             metrics["normalization/return_scale"] = self.normalizer.scale
@@ -322,7 +377,12 @@ class MissionLearner:
         data = torch.load(temporary, map_location="cpu", weights_only=False)
         data["oc3_inference_export"] = True
         data["oc3_mission"] = mission
-        data["option_critic_phase"] = 4 if self.frozen else 3
+        data["option_critic_phase"] = 4 if self.frozen or self.meta else 3
+        if self.meta:
+            data["oc4_stage"] = "transfer" if self.frozen else "meta_training"
+            if self.meta.fixed_option_steps:
+                data["attention_conditioned_outputs"].remove("termination")
+                data["termination_peer_context"] = "fixed_duration"
         data["oc3_library_architecture"] = self.library.architecture
         if self.normalizer is not None:
             for name in ("actor", "team_critic", "action_critic", "option_critic"):

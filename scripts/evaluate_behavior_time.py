@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import importlib
+import json
 import math
+import secrets
 from pathlib import Path
 
 from isaaclab.app import AppLauncher
@@ -126,7 +129,7 @@ parser.add_argument(
     help=(
         "Checkpoint path pattern relative to --checkpoint-root. Supports "
         "{mission}, {prefix}, {index}, {i}, and {run}. Defaults to "
-        "{prefix}_cyclamen_hpc_{index}/poca_final.pt."
+        "{prefix}_cyclamen_p6_hpc_{index}/poca_final.pt."
     ),
 )
 parser.add_argument(
@@ -135,7 +138,7 @@ parser.add_argument(
     default=None,
     help=(
         "Dandelion checkpoint pattern relative to --checkpoint-root. Defaults to "
-        "{prefix}_dandelion_hpc_{index}/poca_final.pt."
+        "{prefix}_dandelion_p6_hpc_{index}/poca_final.pt."
     ),
 )
 parser.add_argument(
@@ -145,7 +148,7 @@ parser.add_argument(
     help=(
         "Checkpoint path pattern relative to --checkpoint-root. Supports "
         "{mission}, {prefix}, {index}, {i}, and {run}. Defaults to "
-        "OC_{prefix}_cyclamen_hpc_{index}/option_critic_final.pt."
+        "OC_{prefix}_cyclamen_v8_p6_hpc_{index}/option_critic_final.pt."
     ),
 )
 parser.add_argument(
@@ -154,10 +157,15 @@ parser.add_argument(
     default=None,
     help=(
         "OC2 checkpoint pattern relative to --checkpoint-root. Defaults to "
-        "OC2_{prefix}_cyclamen_aoc_hpc_{index}/option_critic_2_final.pt."
+        "OC2_{prefix}_cyclamen_aoc_v7_p6_hpc_{index}/option_critic_2_final.pt."
     ),
 )
 parser.add_argument("--num-runs", type=int, default=10)
+parser.add_argument("--allow-partial", action="store_true",
+                    help="Permit under-budget checkpoints and fallback to the last numbered save.")
+parser.add_argument("--allow-legacy", action="store_true",
+                    help="Allow historical checkpoints with incomplete protocol metadata.")
+parser.add_argument("--expected-revision", help="Require a specific source commit for all controllers.")
 parser.add_argument(
     "--episodes-per-checkpoint",
     type=int,
@@ -182,7 +190,7 @@ parser.add_argument(
     default=None,
     help="Output directory. Defaults to analysis/<mission>_behavior_time.",
 )
-parser.add_argument("--seed", type=int, default=0, help="Base reset seed; use -1 to leave env stochastic.")
+parser.add_argument("--seed", type=int, default=0, help="Scenario seed; -1 draws one seed for this comparison.")
 parser.add_argument(
     "--deterministic",
     action="store_true",
@@ -237,6 +245,9 @@ import torch
 
 import SwarmACB_isaac.tasks  # noqa: F401
 from SwarmACB_isaac.tasks.direct.agents.config_loader import load_config
+from SwarmACB_isaac.tasks.direct.agents.network_config import (
+    PAPER_PARITY_VERSION, source_revision, validate_episode_clock,
+)
 from SwarmACB_isaac.tasks.direct.agents.learned_option_critic_networks import (
     LearnedOptionActor,
 )
@@ -298,26 +309,27 @@ def _oc2_config() -> str:
 
 
 def _classical_pattern() -> str:
-    return args.classical_pattern or "{prefix}_cyclamen_hpc_{index}/poca_final.pt"
+    return args.classical_pattern or "{prefix}_cyclamen_p6_hpc_{index}/poca_final.pt"
 
 
 def _dandelion_pattern() -> str:
-    return args.dandelion_pattern or "{prefix}_dandelion_hpc_{index}/poca_final.pt"
+    return args.dandelion_pattern or "{prefix}_dandelion_p6_hpc_{index}/poca_final.pt"
 
 
 def _oc_pattern() -> str:
-    return args.oc_pattern or "OC_{prefix}_cyclamen_hpc_{index}/option_critic_final.pt"
+    return args.oc_pattern or "OC_{prefix}_cyclamen_v8_p6_hpc_{index}/option_critic_final.pt"
 
 
 def _oc2_pattern() -> str:
     return (
         args.oc2_pattern
-        or "OC2_{prefix}_cyclamen_aoc_hpc_{index}/option_critic_2_final.pt"
+        or "OC2_{prefix}_cyclamen_aoc_v7_p6_hpc_{index}/option_critic_2_final.pt"
     )
 
 
 def _output_dir() -> Path:
-    return Path(args.output_dir or f"analysis/{_mission_prefix().lower()}_behavior_time")
+    methods = "_".join(dict.fromkeys(args.methods))
+    return Path(args.output_dir or f"analysis/{_mission_prefix().lower()}_behavior_time_p{PAPER_PARITY_VERSION}_{methods}")
 
 
 def _task_from_overrides(env_overrides: dict) -> str | None:
@@ -336,8 +348,9 @@ def _resolve_env_cfg(task_id: str):
 
 def _load_env(config_path: str, num_envs: int, learned_options: bool = False):
     _run_name, variant, cfg, env_overrides = load_config(config_path)
-    decision_period = max(1, int(getattr(cfg, "decision_period", 1)))
-    task_id = args.task or _task_from_overrides(env_overrides) or _mission_preset()["task"]
+    decision_period = cfg.decision_period
+    configured_task = _task_from_overrides(env_overrides)
+    task_id = args.task or configured_task or _mission_preset()["task"]
     env_cfg = _resolve_env_cfg(task_id)
     env_cfg.seed = None if args.seed < 0 else args.seed
     if hasattr(env_cfg, "update_variant"):
@@ -357,6 +370,7 @@ def _load_env(config_path: str, num_envs: int, learned_options: bool = False):
         else:
             print(f"[BehaviorTime] Warning: ignored unknown environment override {key!r}", flush=True)
     env = gym.make(task_id, cfg=env_cfg)
+    validate_episode_clock(env.unwrapped.max_episode_length, decision_period, env_cfg.deadline_mode)
     env_step_dt = env_cfg.sim.dt * env_cfg.decimation
     decision_dt = env_step_dt * decision_period
     return env, variant, decision_dt, decision_period
@@ -404,7 +418,8 @@ def _latest_checkpoint_fallback(path: Path) -> Path | None:
         candidates = sorted(path.parent.glob("option_critic_2_*.pt"), key=_checkpoint_step)
     else:
         candidates = []
-    candidates = [candidate for candidate in candidates if candidate.name != path.name]
+    candidates = [candidate for candidate in candidates if _checkpoint_step(candidate) >= 0
+                  and candidate.stem.rsplit("_", 1)[0] == path.stem.rsplit("_", 1)[0]]
     return candidates[-1] if candidates else None
 
 
@@ -415,7 +430,7 @@ def _validate_checkpoints(paths: list[Path], method: str) -> list[Path]:
         if path.exists():
             existing.append(path)
             continue
-        fallback = _latest_checkpoint_fallback(path)
+        fallback = _latest_checkpoint_fallback(path) if args.allow_partial else None
         if fallback is not None:
             print(
                 f"[BehaviorTime] {method}: using latest checkpoint {fallback} "
@@ -435,6 +450,68 @@ def _validate_checkpoints(paths: list[Path], method: str) -> list[Path]:
     if missing:
         print(f"[BehaviorTime] {method}: skipping {len(missing)} missing checkpoint(s).", flush=True)
     return existing
+
+
+def _checkpoint_record(spec, ckpt, env, period):
+    path = spec["checkpoint"]
+    _, variant, cfg, overrides = load_config(spec["config"])
+    protocol = ckpt.get("protocol", {})
+    version = ckpt.get("paper_parity_version")
+    legacy = (version or 0) < PAPER_PARITY_VERSION
+    if not legacy and (version != PAPER_PARITY_VERSION or not protocol):
+        raise ValueError(f"{path}: unsupported version or missing training protocol")
+    if legacy and not args.allow_legacy:
+        raise ValueError(f"{path}: expected protocol p{PAPER_PARITY_VERSION}; use --allow-legacy for historical data")
+    task = env.spec.id
+    phase = ckpt.get("option_critic_phase")
+    if ckpt.get("oc3_inference_export"):
+        if ckpt.get("oc3_mission") != _mission_prefix() or phase not in (3, 4):
+            raise ValueError(f"{path}: inconsistent OC3 export metadata")
+        spec["method"] = f"OC{phase}-{ckpt['oc3_library_architecture']}-Cyclamen"
+    checks = {
+        "configured task": (overrides.get("task"), task),
+        "configured period": (cfg.decision_period, period),
+        "configured duration": (overrides.get("episode_length_s"), env.unwrapped.cfg.episode_length_s),
+        "trainer": (ckpt.get("trainer_type", "poca"), cfg.trainer_type),
+        "variant": (ckpt.get("variant"), variant),
+        "decision period": (ckpt.get("decision_period", protocol.get("decision_period")), period),
+        "task": (protocol.get("task"), task),
+        "duration": (protocol.get("episode_length_s"), env.unwrapped.cfg.episode_length_s),
+        "recurrent": (ckpt.get("recurrent"), cfg.recurrent),
+    }
+    if cfg.trainer_type == "poca":
+        checks["discrete"] = (ckpt.get("discrete"), variant != "dandelion")
+    else:
+        checks["options"] = (ckpt.get("num_options"), cfg.num_options)
+    if cfg.trainer_type == "learned_option_critic":
+        for key in ("reactive_intra_options", "linear_intra_options"):
+            checks[key] = (ckpt.get(key, False), getattr(cfg, key))
+    if not legacy and cfg.trainer_type != "poca":
+        checks["training schema"] = (ckpt.get("training_checkpoint_version"),
+                                      8 if cfg.trainer_type == "option_critic" else 7)
+    if args.expected_revision and protocol.get("revision") != args.expected_revision:
+        raise ValueError(f"{path}: source revision does not match --expected-revision")
+    for key, (actual, expected) in checks.items():
+        if actual != expected and not (legacy and actual is None):
+            raise ValueError(f"{path}: {key} {actual!r}, expected {expected!r}")
+    step = ckpt.get("global_step")
+    if not args.allow_partial and (step is None or step != cfg.total_timesteps
+                                   or protocol.get("total_timesteps", cfg.total_timesteps) != cfg.total_timesteps):
+        raise ValueError(f"{path}: expected budget {cfg.total_timesteps}, got step {step}. Check config or use --allow-partial.")
+    if legacy:
+        print(f"[BehaviorTime] Historical checkpoint, provenance incomplete: {path}", flush=True)
+    return {
+        "checkpoint": str(path.resolve()), "config": str(spec["config"]), "method": spec["method"],
+        "version": version, "phase": phase, "legacy": legacy, "protocol": protocol, "global_step": step,
+        "run_index": _infer_run_index(path), "sha256": _checkpoint_hash(path),
+        "expected_budget": cfg.total_timesteps, "training_seed": ckpt.get("seed"),
+        "schema": {key: pair[0] for key, pair in checks.items()},
+    }
+
+
+def _checkpoint_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _build_policy(ckpt: dict, obs_dim: int, device: torch.device):
@@ -641,27 +718,45 @@ def _finalize_persistence_env(
     lengths.zero_()
 
 
+def _sample_wheels(dist, generator):
+    draw = torch.normal(dist.loc, dist.scale, generator=generator)
+    return draw.tanh() if hasattr(dist, "base_dist") else draw
+
+
 def _evaluate_checkpoints_parallel(
     env,
     controller_specs: list[dict],
     decision_dt: float,
     decision_period: int,
-    seed: int | None,
+    seed: int,
     replicas_per_controller: int,
+    *,
+    termination_hook=None,
 ) -> list[dict]:
     """Evaluate multiple episodes and controllers in one vectorized simulation."""
-    obs_dict, _ = _reset_env(env, seed)
     unwrapped = env.unwrapped
     device = unwrapped.device
     agents = unwrapped.cfg.possible_agents
     num_agents = len(agents)
     controller_count = len(controller_specs)
     evaluation_count = controller_count * replicas_per_controller
-    if unwrapped.num_envs < evaluation_count:
+    if unwrapped.num_envs != evaluation_count:
         raise ValueError(
             f"Parallel evaluation needs {evaluation_count} envs, got {unwrapped.num_envs}."
         )
 
+    # Repeat scenarios, not controllers' observations: sensors still depend
+    # on the trajectory. Isolate packet drops, random turns and policy draws.
+    unwrapped.evaluation_replicas = replicas_per_controller
+    for obj, attr, offset in ((unwrapped.sensors, "packet_generator", 1),
+                              (unwrapped.behavior_modules, "turn_generator", 2)):
+        obj.evaluation_replicas = replicas_per_controller
+        setattr(obj, attr, torch.Generator(device=device).manual_seed(seed + offset))
+    obs_dict, _ = _reset_env(env, seed)
+    poses = torch.cat((unwrapped.agent_pos, unwrapped.agent_yaw.unsqueeze(-1)), dim=-1).cpu()
+    if not torch.equal(poses, poses[:replicas_per_controller].repeat(controller_count, 1, 1)):
+        raise RuntimeError("Initial poses differ between controllers")
+    scenarios = [hashlib.sha256(p.numpy().tobytes()).hexdigest()[:16] for p in poses[:replicas_per_controller]]
     policies = []
     for controller_index, spec in enumerate(controller_specs):
         env_start = controller_index * replicas_per_controller
@@ -669,13 +764,17 @@ def _evaluate_checkpoints_parallel(
         checkpoint_path = spec["checkpoint"]
         obs_dim = obs_dict[agents[0]][env_start].reshape(-1).shape[-1]
         ckpt = torch.load(checkpoint_path, map_location=device)
+        spec["record"] = _checkpoint_record(spec, ckpt, env, decision_period)
         policy = _build_policy(ckpt, obs_dim, device)
+        policy["generator"] = torch.Generator(device=device).manual_seed(seed + 3)
         policy.update({
             "method": spec["method"],
             "checkpoint": checkpoint_path,
             "run_index": _infer_run_index(checkpoint_path),
             "env_start": env_start,
             "env_end": env_end,
+            "termination_label": spec.get("termination_label", args.termination_mode),
+            "forced_option": spec.get("forced_option", args.force_option),
         })
         recurrent_batch = replicas_per_controller * num_agents
         if policy["trainer_type"] in ("option_critic", "learned_option_critic"):
@@ -767,6 +866,7 @@ def _evaluate_checkpoints_parallel(
                 obs = obs.reshape(replicas_per_controller, num_agents, -1)
                 flat_obs = obs.reshape(-1, obs.shape[-1])
                 model = policy["model"]
+                rng = policy["generator"]
 
                 if policy["trainer_type"] == "learned_option_critic":
                     (
@@ -785,18 +885,19 @@ def _evaluate_checkpoints_parallel(
                     proposed = (
                         option_values.argmax(dim=-1)
                         if args.deterministic
-                        else model.option_dist(
+                        else torch.multinomial(model.option_dist(
                             option_values,
                             epsilon=policy["option_epsilon"],
-                        ).sample()
+                        ).probs, 1, generator=rng).squeeze(-1)
                     ).view(replicas_per_controller, num_agents)
-                    if args.force_option >= 0:
-                        if args.force_option >= policy["num_actions"]:
+                    forced_option = policy["forced_option"]
+                    if forced_option >= 0:
+                        if forced_option >= policy["num_actions"]:
                             raise ValueError(
-                                f"Forced option {args.force_option} is outside "
+                                f"Forced option {forced_option} is outside "
                                 f"[0, {policy['num_actions'] - 1}]."
                             )
-                        proposed.fill_(args.force_option)
+                        proposed.fill_(forced_option)
 
                     current = policy["current_options"]
                     force_new = (current < 0) & active.unsqueeze(-1)
@@ -816,7 +917,7 @@ def _evaluate_checkpoints_parallel(
                     learned_terminate = (
                         beta_logits > 0.0
                         if args.deterministic
-                        else torch.distributions.Bernoulli(logits=beta_logits).sample().bool()
+                        else torch.bernoulli(beta_prob, generator=rng).bool()
                     ) & active.unsqueeze(-1)
                     terminate = _termination_intervention(
                         learned_terminate,
@@ -824,6 +925,10 @@ def _evaluate_checkpoints_parallel(
                         policy["option_age"],
                         decision_dt,
                     )
+                    if forced_option >= 0:
+                        terminate = torch.zeros_like(valid)
+                    elif termination_hook is not None:
+                        terminate = termination_hook(policy, terminate & valid) & valid
                     termination_counts[start:end] += (terminate & valid).sum(dim=1).double()
                     boundary = terminate | force_new
                     current = torch.where(boundary, proposed, current)
@@ -839,7 +944,7 @@ def _evaluate_checkpoints_parallel(
                         action_stds,
                         current.reshape(-1),
                     )
-                    raw_actions = action_dist.mean if args.deterministic else action_dist.sample()
+                    raw_actions = action_dist.mean if args.deterministic else _sample_wheels(action_dist, rng)
                     if policy["action_transform"] == "clip_minus3_3_divide3":
                         raw_actions = raw_actions.clamp(-3.0, 3.0) / 3.0
                     elif policy["action_transform"] != "identity_normalized":
@@ -864,7 +969,7 @@ def _evaluate_checkpoints_parallel(
                     proposed = (
                         option_logits.argmax(dim=-1)
                         if args.deterministic
-                        else torch.distributions.Categorical(logits=option_logits).sample()
+                        else torch.multinomial(option_logits.softmax(-1), 1, generator=rng).squeeze(-1)
                     ).view(replicas_per_controller, num_agents)
                     current = policy["current_options"]
                     force_new = (current < 0) & active.unsqueeze(-1)
@@ -884,7 +989,7 @@ def _evaluate_checkpoints_parallel(
                     learned_terminate = (
                         beta_logits > 0.0
                         if args.deterministic
-                        else torch.distributions.Bernoulli(logits=beta_logits).sample().bool()
+                        else torch.bernoulli(beta_prob, generator=rng).bool()
                     ) & active.unsqueeze(-1)
                     terminate = _termination_intervention(
                         learned_terminate,
@@ -892,6 +997,9 @@ def _evaluate_checkpoints_parallel(
                         policy["option_age"],
                         decision_dt,
                     )
+                    if termination_hook is not None:
+                        # The selector and forced first selection remain local to each robot.
+                        terminate = termination_hook(policy, terminate & valid) & valid
                     termination_counts[start:end] += (terminate & valid).sum(dim=1).double()
                     boundary = terminate | force_new
                     current = torch.where(boundary, proposed, current)
@@ -905,7 +1013,7 @@ def _evaluate_checkpoints_parallel(
 
                 elif policy["continuous"]:
                     dist = model.get_dist(flat_obs)
-                    raw_actions = dist.mean if args.deterministic else dist.sample()
+                    raw_actions = dist.mean if args.deterministic else _sample_wheels(dist, rng)
                     continuous_actions[start:end] = raw_actions.clamp(-3.0, 3.0).div(3.0).view(
                         replicas_per_controller,
                         num_agents,
@@ -924,12 +1032,12 @@ def _evaluate_checkpoints_parallel(
                     flat_actions = (
                         logits.argmax(dim=-1)
                         if args.deterministic
-                        else torch.distributions.Categorical(logits=logits).sample()
+                        else torch.multinomial(logits.softmax(-1), 1, generator=rng).squeeze(-1)
                     )
                     action_ids[start:end] = flat_actions.view(replicas_per_controller, num_agents)
                 else:
                     dist = model.get_dist(flat_obs)
-                    flat_actions = dist.probs.argmax(dim=-1) if args.deterministic else dist.sample()
+                    flat_actions = dist.probs.argmax(dim=-1) if args.deterministic else torch.multinomial(dist.probs, 1, generator=rng).squeeze(-1)
                     action_ids[start:end] = flat_actions.view(replicas_per_controller, num_agents)
 
                 for local_index in active.nonzero(as_tuple=False).flatten().tolist():
@@ -990,6 +1098,8 @@ def _evaluate_checkpoints_parallel(
         entropy, normalized_entropy = _usage_entropy(fractions)
         segment_steps = [steps for _category, steps in dwell_segments[env_index]]
         segment_seconds = [steps * decision_dt for steps in segment_steps]
+        if sum(segment_steps) != total_counts.item() or len(segment_steps) != switch_counts[env_index].item() + num_agents:
+            raise RuntimeError("Invalid dwell accounting: segments must cover all decisions including final holds")
         per_behavior_steps = [
             [steps for category, steps in dwell_segments[env_index] if category == target]
             for target in range(num_categories)
@@ -1002,14 +1112,16 @@ def _evaluate_checkpoints_parallel(
             "run_index": policy["run_index"],
             "episode_index": episode_index,
             "evaluation_seed": seed,
-            "termination_mode": args.termination_mode if option_method else "not_applicable",
-            "forced_option": args.force_option if option_method else -1,
+            "scenario_id": scenarios[episode_index],
+            "eligible_transitions": int(total_counts.item()) - num_agents,
+            "termination_mode": policy["termination_label"] if option_method else "not_applicable",
+            "forced_option": policy["forced_option"] if option_method else -1,
             "checkpoint": str(policy["checkpoint"]),
             "reward_mean": ep_reward[env_index].item(),
             "episode_steps_mean": episode_lengths[env_index].float().item(),
             "total_robot_seconds": seconds.sum().item(),
             "switch_count": switch_counts[env_index].item(),
-            "switch_rate": switch_counts[env_index].item() / total_counts.item(),
+            "switch_rate": switch_counts[env_index].item() / max(1, total_counts.item() - num_agents),
             "termination_count": termination_counts[env_index].item() if option_method else math.nan,
             "termination_rate": (
                 termination_counts[env_index].item() / termination_denominator
@@ -1047,10 +1159,12 @@ def _evaluate_checkpoints_parallel(
                 {
                     "behavior_id": category,
                     "behavior": behavior_names[category],
+                    # Finalization appends exactly one last hold per robot.
+                    "ended_at_deadline": index >= len(segment_steps) - num_agents,
                     "dwell_steps": steps,
                     "dwell_seconds": steps * decision_dt,
                 }
-                for category, steps in dwell_segments[env_index]
+                for index, (category, steps) in enumerate(dwell_segments[env_index])
             ],
             "counts": counts[env_index].cpu().tolist(),
             "seconds": seconds.cpu().tolist(),
@@ -1429,7 +1543,7 @@ def _evaluate_checkpoints_batch(
             "episode_steps_mean": episode_lengths[env_index].float().item(),
             "total_robot_seconds": seconds.sum().item(),
             "switch_count": switch_counts[env_index].item(),
-            "switch_rate": switch_counts[env_index].item() / total_counts.item(),
+            "switch_rate": switch_counts[env_index].item() / max(1, total_counts.item() - num_agents),
             "termination_count": (
                 termination_counts[env_index].item() if option_method else math.nan
             ),
@@ -1692,7 +1806,7 @@ def _aggregate_controller_results(results: list[dict]) -> list[dict]:
         out["reward_episode_min"] = min(rewards)
         out["reward_episode_max"] = max(rewards)
         out["episode_index"] = -1
-        out["evaluation_seed"] = "multiple"
+        out["scenario_id"] = "multiple" if len(rows) > 1 else rows[0]["scenario_id"]
         out["dwell_segments"] = []
         aggregated.append(out)
     return sorted(aggregated, key=lambda row: (row["method"], row["run_index"]))
@@ -1717,6 +1831,7 @@ def _write_csv(results: list[dict], output_dir: Path):
                 "run_index",
                 "episode_index",
                 "evaluation_seed",
+                "scenario_id",
                 "checkpoint",
                 "termination_mode",
                 "forced_option",
@@ -1742,6 +1857,7 @@ def _write_csv(results: list[dict], output_dir: Path):
                     "run_index": row["run_index"],
                     "episode_index": row["episode_index"],
                     "evaluation_seed": row["evaluation_seed"],
+                    "scenario_id": row["scenario_id"],
                     "checkpoint": row["checkpoint"],
                     "termination_mode": row["termination_mode"],
                     "forced_option": row["forced_option"],
@@ -1764,6 +1880,7 @@ def _write_csv(results: list[dict], output_dir: Path):
         "run_index",
         "episode_index",
         "evaluation_seed",
+        "scenario_id", "eligible_transitions",
         "checkpoint",
         "termination_mode",
         "forced_option",
@@ -1804,6 +1921,7 @@ def _write_csv(results: list[dict], output_dir: Path):
                 "run_index": row["run_index"],
                 "episode_index": row["episode_index"],
                 "evaluation_seed": row["evaluation_seed"],
+                "scenario_id": row["scenario_id"], "eligible_transitions": row["eligible_transitions"],
                 "checkpoint": row["checkpoint"],
                 "termination_mode": row["termination_mode"],
                 "forced_option": row["forced_option"],
@@ -1869,6 +1987,7 @@ def _write_csv(results: list[dict], output_dir: Path):
                 "run_index",
                 "episode_index",
                 "evaluation_seed",
+                "scenario_id",
                 "checkpoint",
                 "termination_mode",
                 "forced_option",
@@ -1876,6 +1995,7 @@ def _write_csv(results: list[dict], output_dir: Path):
                 "behavior",
                 "dwell_steps",
                 "dwell_seconds",
+                "ended_at_deadline",
             ],
         )
         writer.writeheader()
@@ -1887,6 +2007,7 @@ def _write_csv(results: list[dict], output_dir: Path):
                     "run_index": row["run_index"],
                     "episode_index": row["episode_index"],
                     "evaluation_seed": row["evaluation_seed"],
+                    "scenario_id": row["scenario_id"],
                     "checkpoint": row["checkpoint"],
                     "termination_mode": row["termination_mode"],
                     "forced_option": row["forced_option"],
@@ -2054,7 +2175,7 @@ def _plot_results(results: list[dict], output_dir: Path):
     _plot_metric_by_method(
         axes[0],
         "switch_rate",
-        "True changes / robot-decision",
+        "ID changes / eligible transition",
         f"{_mission_display()} True Behavior / Option Switch Rate",
     )
     _plot_metric_by_method(
@@ -2140,6 +2261,8 @@ def _plot_results(results: list[dict], output_dir: Path):
 
 
 def main():
+    if args.seed < 0:
+        args.seed = secrets.randbelow(2**31 - 4)
     selected_methods = list(dict.fromkeys(args.methods))
     continuous_methods = {"dandelion", "oc2"}
     if continuous_methods.intersection(selected_methods) and len(selected_methods) != 1:
@@ -2195,8 +2318,12 @@ def main():
     method_specs = []
     for method in selected_methods:
         display_name, config_path, pattern = available_specs[method]
+        _name, variant, evaluation_cfg, overrides = load_config(config_path)
+        expected = {"oc1": "option_critic", "oc2": "learned_option_critic"}.get(method, "poca")
+        if (evaluation_cfg.trainer_type != expected or variant != ("dandelion" if method == "dandelion" else "cyclamen")
+                or overrides.get("task") != _mission_preset()["task"]):
+            raise ValueError(f"{config_path} does not describe {method} on {_mission_display()}")
         if method == "oc2":
-            _name, _variant, evaluation_cfg, _overrides = load_config(config_path)
             if getattr(evaluation_cfg, "linear_intra_options", False):
                 display_name = "OC2-nano-Cyclamen"
             elif getattr(evaluation_cfg, "reactive_intra_options", False):
@@ -2218,6 +2345,8 @@ def main():
                 "config": config_path,
                 "checkpoint": checkpoint,
             })
+        if len({_infer_run_index(p) for p in checkpoints}) != len(checkpoints):
+            raise ValueError(f"{method}: ambiguous run IDs. Use one indexed checkpoint per run.")
 
     if not controller_specs:
         raise RuntimeError("No evaluations completed.")
@@ -2230,6 +2359,9 @@ def main():
     if requested_batch_size <= 0:
         requested_batch_size = len(controller_specs)
     batch_size = max(1, min(requested_batch_size, len(controller_specs)))
+    # Every action tensor must fill the scene, including the final batch.
+    while len(controller_specs) % batch_size:
+        batch_size -= 1
 
     results: list[dict] = []
     parallel_replicas = args.episodes_per_checkpoint
@@ -2258,7 +2390,7 @@ def main():
                 f"{method_summary}",
                 flush=True,
             )
-            batch_seed = None if args.seed < 0 else args.seed
+            batch_seed = args.seed
             batch_results = _evaluate_checkpoints_parallel(
                 env,
                 batch,
@@ -2293,8 +2425,21 @@ def main():
     if not results:
         raise RuntimeError("No evaluations completed.")
 
+    for replica in range(parallel_replicas):
+        ids = {row["scenario_id"] for row in results if row["episode_index"] == replica}
+        if len(ids) != 1:
+            raise RuntimeError(f"Replica {replica} starts differ across batches: {ids}")
+    manifest = {
+        "evaluation_revision": source_revision(), "protocol_version": PAPER_PARITY_VERSION,
+        "mission": _mission_key(), "seed": args.seed, "decision_dt": decision_dt,
+        "replicas": parallel_replicas, "batch_size": batch_size, "deterministic": args.deterministic,
+        "termination_mode": args.termination_mode, "fixed_duration_s": args.fixed_option_duration_s,
+        "forced_option": args.force_option, "controllers": [spec["record"] for spec in controller_specs],
+        "scenarios": [row["scenario_id"] for row in results[:parallel_replicas]],
+    }
     csv_paths = _write_csv(results, output_dir)
     plot_paths = _plot_results(results, output_dir)
+    (output_dir / "evaluation_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print("\n[BehaviorTime] Wrote:")
     for path in (*csv_paths, *plot_paths):
         print(f"  {path}")

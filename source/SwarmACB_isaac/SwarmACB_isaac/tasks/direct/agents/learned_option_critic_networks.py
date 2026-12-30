@@ -5,9 +5,9 @@
 
 Each learned option receives its own attended local sensor observation. Its
 option value, continuous two-wheel intra-option policy, and termination
-function are computed from that attended representation. New checkpoints
-follow Attention Option-Critic and select options epsilon-softly from the
-attended option values. There is no unmasked shortcut to any option output.
+function are computed from that attended representation. OC4 adds private
+manager context to selection and termination only. Its optional categorical
+PPO selector replaces epsilon-soft local values with policy logits.
 """
 
 from __future__ import annotations
@@ -25,7 +25,11 @@ from .poca_networks import LinearEncoder, _linear_layer, _mlagents_lstm
 LEARNED_OPTION_CRITIC_VERSION = 4
 REACTIVE_OPTION_CRITIC_VERSION = 5
 LINEAR_OPTION_CRITIC_VERSION = 6
-SUPPORTED_LEARNED_OPTION_CRITIC_VERSIONS = (2, 3, 4, 5, 6)
+META_OPTION_CRITIC_VERSION = 7
+PPO_META_OPTION_CRITIC_VERSION = 8
+SUPPORTED_LEARNED_OPTION_CRITIC_VERSIONS = (
+    2, 3, 4, 5, 6, META_OPTION_CRITIC_VERSION, PPO_META_OPTION_CRITIC_VERSION,
+)
 
 
 def option_transition_probs(
@@ -145,6 +149,8 @@ class LearnedOptionActor(nn.Module):
         squash_actions: bool = False,
         reactive_intra_options: bool = False,
         linear_intra_options: bool = False,
+        private_manager: bool = False,
+        fixed_option_steps: int = 0,
     ):
         super().__init__()
         self.obs_dim = int(obs_dim)
@@ -164,6 +170,15 @@ class LearnedOptionActor(nn.Module):
         self.squash_actions = bool(squash_actions)
         self.reactive_intra_options = bool(reactive_intra_options)
         self.linear_intra_options = bool(linear_intra_options)
+        self.private_manager = private_manager
+        self.ppo_selector = private_manager and not self.epsilon_greedy_selector
+        if private_manager and separate_selector:
+            raise ValueError("OC4 uses a single set of private selection heads")
+        self.fixed_option_steps = fixed_option_steps
+        if private_manager and self.reactive_intra_options:
+            raise ValueError("OC4 requires recurrent options")
+        if type(fixed_option_steps) is not int or fixed_option_steps < 0 or (fixed_option_steps and not private_manager):
+            raise ValueError("Fixed option intervals require OC4 and a positive decision count")
         self.manager_obs_dim = 4 if self.obs_dim == 24 else self.obs_dim
 
         if self.obs_dim not in (4, 24):
@@ -238,22 +253,28 @@ class LearnedOptionActor(nn.Module):
             kernel_init="kaiming_normal",
         )
 
+        control_width = self.option_hidden
+        if private_manager:
+            # The library owns its own attention history. Neither a task ID
+            # nor the private manager's state can change the motor outputs.
+            self.mask_encoder = LinearEncoder(self.manager_obs_dim, num_layers, hidden, kernel_init="kaiming_normal")
+            self.mask_lstm, _ = _mlagents_lstm(hidden, memory_size)
+            control_width += self.manager_hidden_size
         self.option_value_heads = nn.ModuleList([
             _linear_layer(
-                self.option_hidden,
+                control_width,
                 1,
                 kernel_init="kaiming_normal",
                 kernel_gain=0.1,
             )
-            for _ in range(self.num_options)
+            for _ in range(0 if self.ppo_selector else self.num_options)
         ])
-        # Architecture version 3 used a separate PPO selector. It is retained
-        # only so completed legacy checkpoints remain playable; version 4
-        # follows AOC and selects epsilon-soft from option values directly.
-        if self.separate_selector:
+        # v3 had both heads. In OC4-PPO the private logits replace local Q;
+        # they must never be rescaled by the value normalizer.
+        if self.separate_selector or self.ppo_selector:
             self.selector_heads = nn.ModuleList([
                 _linear_layer(
-                    self.option_hidden,
+                    control_width,
                     1,
                     kernel_init="kaiming_normal",
                     kernel_gain=0.01,
@@ -271,12 +292,12 @@ class LearnedOptionActor(nn.Module):
         ])
         self.termination_heads = nn.ModuleList([
             _linear_layer(
-                self.option_hidden,
+                control_width,
                 1,
                 kernel_init="kaiming_normal",
                 kernel_gain=0.1,
             )
-            for _ in range(self.num_options)
+            for _ in range(0 if fixed_option_steps else self.num_options)
         ])
         termination_bias = math.log(
             initial_termination_probability
@@ -305,8 +326,11 @@ class LearnedOptionActor(nn.Module):
             ))
 
         # Mini omits the global state; per-option memory still serves Q/beta.
+        # A fixed clock is part of the rollout state, so sequence replay,
+        # arrival bootstraps and playback see exactly the same boundaries.
+        self.context_size = self.manager_hidden_size * (2 if private_manager else 1) + int(bool(fixed_option_steps))
         self.hidden_size = (
-            self.manager_hidden_size
+            self.context_size
             + self.num_options * self.option_recurrent_size
         )
 
@@ -372,12 +396,14 @@ class LearnedOptionActor(nn.Module):
                 )
             ),
             separate_selector=(version == 3),
-            epsilon_greedy_selector=(version >= 4),
+            epsilon_greedy_selector=(4 <= version <= META_OPTION_CRITIC_VERSION),
             squash_actions=squash_actions,
             reactive_intra_options=(version in (
                 REACTIVE_OPTION_CRITIC_VERSION, LINEAR_OPTION_CRITIC_VERSION,
             )),
             linear_intra_options=(version == LINEAR_OPTION_CRITIC_VERSION),
+            private_manager=(version in (META_OPTION_CRITIC_VERSION, PPO_META_OPTION_CRITIC_VERSION)),
+            fixed_option_steps=checkpoint.get("fixed_option_steps", 0),
         ).to(device)
         actor.load_state_dict(checkpoint["actor"])
         return actor
@@ -407,15 +433,15 @@ class LearnedOptionActor(nn.Module):
                 f"h={tuple(h.shape)} c={tuple(c.shape)}"
             )
         manager_state = (
-            h[..., :self.manager_hidden_size].contiguous(),
-            c[..., :self.manager_hidden_size].contiguous(),
+            h[..., :self.context_size].contiguous(),
+            c[..., :self.context_size].contiguous(),
         )
-        option_h = h[..., self.manager_hidden_size:].reshape(
+        option_h = h[..., self.context_size:].reshape(
             1,
             batch_size * self.num_options,
             self.option_recurrent_size,
         )
-        option_c = c[..., self.manager_hidden_size:].reshape_as(option_h)
+        option_c = c[..., self.context_size:].reshape_as(option_h)
         return manager_state, (option_h.contiguous(), option_c.contiguous())
 
     def _pack_state(
@@ -471,11 +497,20 @@ class LearnedOptionActor(nn.Module):
             manager_encoded = self.manager_encoder(
                 manager_obs.reshape(-1, self.manager_obs_dim)
             ).view(batch_size, sequence_length, -1)
+            width = self.manager_hidden_size
             manager_features, next_manager_state = self.manager_lstm(
-                manager_encoded,
-                manager_state,
+                manager_encoded, tuple(v[..., :width].contiguous() for v in manager_state),
             )
-            attention_context = manager_features + sensor_context
+            if self.private_manager:
+                mask_encoded = self.mask_encoder(manager_obs.reshape(-1, self.manager_obs_dim))
+                mask_features, next_mask = self.mask_lstm(
+                    mask_encoded.view(batch_size, sequence_length, -1),
+                    tuple(v[..., width:2*width].contiguous() for v in manager_state),
+                )
+                attention_context = mask_features + sensor_context
+                next_manager_state = tuple(torch.cat([a, b], dim=-1) for a, b in zip(next_manager_state, next_mask))
+            else:
+                attention_context = manager_features + sensor_context
         attentions = torch.sigmoid(
             self.attention_head(attention_context).view(
                 batch_size,
@@ -518,9 +553,15 @@ class LearnedOptionActor(nn.Module):
             self.option_hidden,
         ).permute(0, 2, 1, 3).contiguous()
 
+        control_features = option_features
+        if self.private_manager:
+            # Private selection/termination losses must not rewrite a learned skill.
+            context = manager_features.unsqueeze(-2).expand(-1, -1, self.num_options, -1)
+            control_features = torch.cat([option_features.detach(), context], dim=-1)
+        score_heads = self.selector_heads if self.ppo_selector else self.option_value_heads
         option_values = torch.cat([
-            head(option_features[..., option_id, :])
-            for option_id, head in enumerate(self.option_value_heads)
+            head(control_features[..., option_id, :])
+            for option_id, head in enumerate(score_heads)
         ], dim=-1)
         if self.separate_selector:
             selector_logits = torch.cat([
@@ -528,9 +569,8 @@ class LearnedOptionActor(nn.Module):
                 for option_id, head in enumerate(self.selector_heads)
             ], dim=-1)
         else:
-            # AOC uses attended option values directly for epsilon-soft option
-            # selection. Architecture-v2 checkpoints also shared this output,
-            # but interpreted it through a softmax distribution.
+            # Both slots carry the same scores: logits for OC4-PPO and v2,
+            # attended values for epsilon-soft selection.
             selector_logits = option_values
         if self.linear_intra_options:
             # Nano has no motor hidden layer; Q/beta retain their encoder/LSTM.
@@ -545,10 +585,17 @@ class LearnedOptionActor(nn.Module):
             head(motor_features[..., option_id, :])
             for option_id, head in enumerate(self.action_heads)
         ], dim=-2)
-        termination_logits = torch.cat([
-            head(option_features[..., option_id, :])
-            for option_id, head in enumerate(self.termination_heads)
-        ], dim=-1)
+        if self.fixed_option_steps:
+            tick = manager_state[0][0, :, -1:] + torch.arange(sequence_length, device=obs_seq.device)
+            boundary = tick.remainder(self.fixed_option_steps) == 0
+            termination_logits = torch.where(boundary, 100.0, -100.0).unsqueeze(-1).expand_as(option_values)
+            phase = (tick[:, -1:] + 1).remainder(self.fixed_option_steps).unsqueeze(0)
+            next_manager_state = tuple(torch.cat([v, phase], dim=-1) for v in next_manager_state)
+        else:
+            termination_logits = torch.cat([
+                head(control_features[..., option_id, :])
+                for option_id, head in enumerate(self.termination_heads)
+            ], dim=-1)
         action_stds = self.option_log_stds().exp().view(
             1,
             1,
@@ -624,9 +671,7 @@ class LearnedOptionActor(nn.Module):
         """Return the call-and-return policy over options.
 
         Attention Option-Critic uses an epsilon-soft policy over learned
-        ``Q_Omega`` values. Versions 2 and 3 used softmax logits; retaining
-        that path keeps their completed checkpoints playable without using it
-        for new training.
+        ``Q_Omega`` values. OC4-PPO and legacy v2/v3 use softmax logits.
         """
         if not self.epsilon_greedy_selector:
             return Categorical(
@@ -651,7 +696,7 @@ class LearnedOptionActor(nn.Module):
         option_values: torch.Tensor,
         epsilon: float = 0.0,
     ) -> torch.Tensor:
-        """Evaluate ``V_Omega`` under the epsilon-soft option policy.
+        """Evaluate ``V_Omega`` under the current option policy.
 
         The termination-gradient theorem compares continuation with the value
         of reselecting through ``pi_Omega``. The policy probabilities come from

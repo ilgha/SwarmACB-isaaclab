@@ -342,7 +342,7 @@ def function_call_count(path: Path, function_name: str) -> int:
 
 
 def audit_network_resolution(root: Path, network_config, audit: Audit) -> None:
-    audit.equal("paper parity version", network_config.PAPER_PARITY_VERSION, 5)
+    audit.equal("paper parity version", network_config.PAPER_PARITY_VERSION, 6)
 
     loader = (
         root
@@ -585,6 +585,25 @@ def main() -> int:
             linear_intra_options=True,
         )
 
+    for campaign, schema, architecture, prefix in (
+        ("OC3_cyclamen.yaml", "oc3", "reactive", "OC2-mini"),
+        ("OC3_recurrent_cyclamen.yaml", "oc3", "recurrent", "OC2"),
+        ("OC4_cyclamen.yaml", "oc4", "recurrent", "OC2"),
+    ):
+        expected_files.add(campaign)
+        document = yaml.safe_load((config_dir / campaign).read_text(encoding="utf-8"))
+        audit.equal(campaign + " schema", set(document), {schema})
+        settings = document[schema]
+        if schema == "oc4":
+            meta = settings["meta"]
+            cycle = 20_000 * (meta["warmup_rounds"] + meta["joint_rounds"])
+            audit.equal(campaign + " six complete cycles", settings["steps_per_mission"], cycle * 6)
+            audit.equal(campaign + " learned termination", meta["fixed_option_steps"], 0)
+        audit.equal(campaign + " architecture", settings.get("library_architecture", "reactive"), architecture)
+        audit.equal(campaign + " tasks", settings["missions"],
+                    {m: f"{prefix}_{m}_cyclamen.yaml" for m in MISSIONS})
+        audit.equal(campaign + " robot decisions per round",
+                    settings["num_envs_per_mission"] * 20 * settings["rollout_steps"], 20_000)
     actual_files = {path.name for path in config_dir.glob("*.yaml")}
     audit.equal("config file set", actual_files, expected_files)
     audit_environment_sources(root, audit)

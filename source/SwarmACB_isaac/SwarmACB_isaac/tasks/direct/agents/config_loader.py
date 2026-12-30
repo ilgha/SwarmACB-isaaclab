@@ -151,6 +151,10 @@ def load_config(path: str | Path) -> tuple[str, str, Any, dict[str, Any]]:
     # Unity passes one NetworkSettings object to actor and critic. Optional
     # critic_settings values override that shared architecture explicitly.
     apply_network_settings(cfg, network, critic, variant, block)
+    if "profile" in critic:
+        if cfg.trainer_type != "poca" or critic["profile"] not in ("unity", "paper"):
+            raise ValueError("critic_settings.profile is only supported for POCA: unity or paper")
+        cfg.critic_profile = critic["profile"]
 
     # Reward signals
     extrinsic = reward.get("extrinsic", {})

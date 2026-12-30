@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -51,7 +53,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint-root", default="checkpoints")
     parser.add_argument(
         "--output-root",
-        default="analysis/dirgate_option_critic_tests",
+        default=None,
     )
     parser.add_argument("--num-runs", type=int, default=10)
     parser.add_argument("--episodes-per-checkpoint", type=int, default=20)
@@ -114,7 +116,9 @@ def main() -> None:
     scripts_dir = Path(__file__).resolve().parent
     evaluator = scripts_dir / "evaluate_behavior_time.py"
     reporter = scripts_dir / "report_option_critic_validation.py"
-    output_root = Path(args.output_root).resolve()
+    if args.seed < 0:
+        raise ValueError("A common nonnegative --seed is required across validation conditions")
+    output_root = Path(args.output_root or f"analysis/{args.mission}_option_critic_tests_p6").resolve()
     raw_root = output_root / "raw"
     raw_root.mkdir(parents=True, exist_ok=True)
 
@@ -137,6 +141,18 @@ def main() -> None:
         condition_dir = raw_root / condition
         summary_path = condition_dir / "controller_summary.csv"
         if args.skip_existing and summary_path.exists():
+            manifest = json.loads((condition_dir / "evaluation_manifest.json").read_text(encoding="utf-8"))
+            if (manifest["seed"] != args.seed or manifest["replicas"] != args.episodes_per_checkpoint
+                    or manifest["deterministic"] != args.deterministic or manifest["mission"] != args.mission.lower()
+                    or len(manifest["controllers"]) != args.num_runs):
+                raise ValueError(f"{condition}: cached results do not match this campaign")
+            for record in manifest["controllers"]:
+                checkpoint = Path(record["checkpoint"])
+                if not checkpoint.resolve().is_relative_to(Path(args.checkpoint_root).resolve()):
+                    raise ValueError(f"{condition}: checkpoint root changed")
+                with checkpoint.open("rb") as stream:
+                    if record["sha256"] != hashlib.file_digest(stream, "sha256").hexdigest():
+                        raise ValueError(f"{condition}: checkpoint changed since evaluation")
             print(
                 f"[OCValidation] [{index}/{len(selected)}] Skipping {condition}: "
                 f"{summary_path} exists.",

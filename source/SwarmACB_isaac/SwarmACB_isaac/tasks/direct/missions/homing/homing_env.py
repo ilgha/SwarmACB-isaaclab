@@ -73,8 +73,11 @@ class HomingEnv(DirectionalGateEnv):
                 orientation=(math.cos(seg_angle / 2), 0.0, 0.0, math.sin(seg_angle / 2)),
             )
 
+    def _zone_coordinates(self):
+        return self.cfg.goal_center
+
     def _goal_membership(self, pos: torch.Tensor) -> torch.Tensor:
-        center = torch.tensor(self.cfg.goal_center, dtype=pos.dtype, device=pos.device)
+        center = self._zone_centers
         diff = pos - center.view(1, 1, 2)
         return (diff * diff).sum(dim=-1) <= self.cfg.goal_radius ** 2
 

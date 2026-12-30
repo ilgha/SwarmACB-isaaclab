@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import torch
 
+from .sequence_batches import sequence_batches
+
 
 class POCARolloutBuffer:
     """Fixed-horizon rollout storage for POCA.
@@ -242,97 +244,29 @@ class POCARolloutBuffer:
         if self.memory_size <= 0 or self.memory_h is None or self.memory_c is None:
             raise RuntimeError("get_sequence_batches requires recurrent memory storage")
 
-        T, E, N = self.ptr, self.num_envs, self.num_agents
-        L = max(1, min(int(sequence_length), T))
-        chunks: list[tuple[int, int, int, int]] = []
-        for env_id in range(E):
-            segment_start = 0
-            ends = [t + 1 for t in range(T) if self.dones[t, env_id] > 0.5]
-            if not ends or ends[-1] != T:
-                ends.append(T)
-            for segment_end in ends:
-                for start_t in range(segment_start, segment_end, L):
-                    end_t = min(start_t + L, segment_end)
-                    for agent_id in range(N):
-                        chunks.append((env_id, agent_id, start_t, end_t))
-                segment_start = segment_end
-
-        order = torch.randperm(len(chunks), device=self.device).tolist()
-        sequences_per_batch = max(1, int(mini_batch_size) // L)
-
-        def padded(value: torch.Tensor, length: int) -> torch.Tensor:
-            result = torch.zeros(
-                (L, *value.shape[1:]), dtype=value.dtype, device=value.device,
-            )
-            result[:length] = value
-            return result
-
-        for start in range(0, len(order), sequences_per_batch):
-            selected = [chunks[i] for i in order[start:start + sequences_per_batch]]
-            if len(selected) < sequences_per_batch and len(chunks) >= sequences_per_batch:
-                continue
-
-            def stack_group(name: str):
-                values = getattr(self, name)
-                return torch.stack([
-                    padded(values[s:e, env_id], e - s)
-                    for env_id, _agent_id, s, e in selected
-                ])
-
-            def stack_focal(name: str):
-                values = getattr(self, name)
-                return torch.stack([
-                    padded(values[s:e, env_id, agent_id], e - s)
-                    for env_id, agent_id, s, e in selected
-                ])
-
-            loss_mask = torch.zeros(len(selected), L, device=self.device)
-            for row, (_env_id, _agent_id, s, e) in enumerate(selected):
-                loss_mask[row, :e - s] = 1.0
-
+        for seq in sequence_batches(self, sequence_length, mini_batch_size):
             batch = {
-                "obs": stack_focal("obs"),
-                "critic_states": stack_group("critic_states"),
-                "actions": stack_focal("actions"),
-                "critic_actions": stack_group("actions"),
-                "old_log_probs": stack_focal("log_probs"),
-                "advantages": stack_focal("advantages"),
-                "dones": stack_group("dones"),
-                "returns": stack_group("returns"),
-                "old_team_values": stack_group("team_values"),
-                "old_baselines": stack_focal("baselines"),
-                "memory_h": torch.stack([
-                    self.memory_h[s, env_id, agent_id]
-                    for env_id, agent_id, s, _e in selected
-                ]),
-                "memory_c": torch.stack([
-                    self.memory_c[s, env_id, agent_id]
-                    for env_id, agent_id, s, _e in selected
-                ]),
-                "focal_agent_ids": torch.tensor(
-                    [agent_id for _env_id, agent_id, _s, _e in selected],
-                    dtype=torch.long, device=self.device,
-                ),
-                "loss_mask": loss_mask,
+                "obs": seq.focal("obs"),
+                "critic_states": seq.group("critic_states"),
+                "actions": seq.focal("actions"),
+                "critic_actions": seq.group("actions"),
+                "old_log_probs": seq.focal("log_probs"),
+                "advantages": seq.focal("advantages"),
+                "dones": seq.group("dones"),
+                "returns": seq.group("returns"),
+                "old_team_values": seq.group("team_values"),
+                "old_baselines": seq.focal("baselines"),
+                "memory_h": seq.initial_focal("memory_h"),
+                "memory_c": seq.initial_focal("memory_c"),
+                "focal_agent_ids": seq.agent.contiguous(),
+                "loss_mask": seq.valid.float(),
             }
             if self.critic_memory_size > 0:
                 batch.update({
-                    "critic_memory_h": torch.stack([
-                        self.critic_memory_h[s, env_id]
-                        for env_id, _agent_id, s, _e in selected
-                    ]),
-                    "critic_memory_c": torch.stack([
-                        self.critic_memory_c[s, env_id]
-                        for env_id, _agent_id, s, _e in selected
-                    ]),
-                    "baseline_memory_h": torch.stack([
-                        self.baseline_memory_h[s, env_id, agent_id]
-                        for env_id, agent_id, s, _e in selected
-                    ]),
-                    "baseline_memory_c": torch.stack([
-                        self.baseline_memory_c[s, env_id, agent_id]
-                        for env_id, agent_id, s, _e in selected
-                    ]),
+                    "critic_memory_h": seq.initial_group("critic_memory_h"),
+                    "critic_memory_c": seq.initial_group("critic_memory_c"),
+                    "baseline_memory_h": seq.initial_focal("baseline_memory_h"),
+                    "baseline_memory_c": seq.initial_focal("baseline_memory_c"),
                 })
             yield batch
 

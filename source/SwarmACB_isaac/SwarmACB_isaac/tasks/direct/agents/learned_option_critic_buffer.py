@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import torch
 
+from .sequence_batches import sequence_batches
+
 
 class LearnedOptionRolloutBuffer:
     """Recurrent rollout storage for primitive and option-level objectives."""
@@ -276,162 +278,54 @@ class LearnedOptionRolloutBuffer:
         if missing.any():
             raise RuntimeError("OC2 rollout is missing next-option behavior context")
 
-        envs, agents = self.num_envs, self.num_agents
-        length = max(1, min(int(sequence_length), time))
-        chunks: list[tuple[int, int, int, int]] = []
-        for env_id in range(envs):
-            segment_start = 0
-            segment_ends = [
-                t + 1 for t in range(time)
-                if self.dones[t, env_id] > 0.5
-            ]
-            if not segment_ends or segment_ends[-1] != time:
-                segment_ends.append(time)
-            for segment_end in segment_ends:
-                for start_t in range(segment_start, segment_end, length):
-                    end_t = min(start_t + length, segment_end)
-                    for agent_id in range(agents):
-                        chunks.append((env_id, agent_id, start_t, end_t))
-                segment_start = segment_end
-
-        order = torch.randperm(len(chunks), device=self.device).tolist()
-        sequences_per_batch = max(1, int(mini_batch_size) // length)
-
-        def padded(value: torch.Tensor, active: int) -> torch.Tensor:
-            result = torch.zeros(
-                (length, *value.shape[1:]),
-                dtype=value.dtype,
-                device=value.device,
-            )
-            result[:active] = value
-            return result
-
-        for offset in range(0, len(order), sequences_per_batch):
-            selected = [
-                chunks[index]
-                for index in order[offset:offset + sequences_per_batch]
-            ]
-            if (
-                len(selected) < sequences_per_batch
-                and len(chunks) >= sequences_per_batch
-            ):
-                continue
-
-            def stack_group(name: str):
-                values = getattr(self, name)
-                return torch.stack([
-                    padded(values[start:end, env_id], end - start)
-                    for env_id, _agent_id, start, end in selected
-                ])
-
-            def stack_focal(name: str):
-                values = getattr(self, name)
-                return torch.stack([
-                    padded(
-                        values[start:end, env_id, agent_id],
-                        end - start,
-                    )
-                    for env_id, agent_id, start, end in selected
-                ])
-
-            loss_mask = torch.zeros(
-                len(selected),
-                length,
-                device=self.device,
-            )
-            for row, (_env_id, _agent_id, start, end) in enumerate(selected):
-                loss_mask[row, :end - start] = 1.0
-
+        for seq in sequence_batches(self, sequence_length, mini_batch_size):
             yield {
-                "obs": stack_focal("obs"),
-                "next_obs": stack_focal("next_obs"),
-                "critic_states": stack_group("critic_states"),
-                "next_critic_states": stack_group("next_critic_states"),
-                "options": stack_focal("options"),
-                "critic_options": stack_group("options"),
-                "next_critic_options": stack_group("next_options"),
-                "next_option_probs": stack_focal("next_option_probs"),
-                "old_option_log_probs": stack_focal("option_log_probs"),
-                "old_local_option_values": stack_focal(
+                "obs": seq.focal("obs"),
+                "next_obs": seq.focal("next_obs"),
+                "critic_states": seq.group("critic_states"),
+                "next_critic_states": seq.group("next_critic_states"),
+                "options": seq.focal("options"),
+                "critic_options": seq.group("options"),
+                "next_critic_options": seq.group("next_options"),
+                "next_option_probs": seq.focal("next_option_probs"),
+                "old_option_log_probs": seq.focal("option_log_probs"),
+                "old_local_option_values": seq.focal(
                     "local_option_values"
                 ),
-                "option_masks": stack_focal("option_masks"),
-                "actions": stack_focal("actions"),
-                "critic_actions": stack_group("actions"),
-                "old_action_log_probs": stack_focal("action_log_probs"),
-                "action_advantages": stack_focal("action_advantages"),
-                "option_advantages": stack_focal("option_advantages"),
-                "returns": stack_group("returns"),
-                "old_team_values": stack_group("team_values"),
-                "old_action_baselines": stack_focal("action_baselines"),
-                "old_joint_option_values": stack_group(
+                "option_masks": seq.focal("option_masks"),
+                "termination_options": seq.focal("termination_options"),
+                "termination_valid": seq.focal("termination_valid"),
+                "actions": seq.focal("actions"),
+                "critic_actions": seq.group("actions"),
+                "old_action_log_probs": seq.focal("action_log_probs"),
+                "action_advantages": seq.focal("action_advantages"),
+                "option_advantages": seq.focal("option_advantages"),
+                "returns": seq.group("returns"),
+                "old_team_values": seq.group("team_values"),
+                "old_action_baselines": seq.focal("action_baselines"),
+                "old_joint_option_values": seq.group(
                     "joint_option_values",
                 ),
-                "old_option_baselines": stack_focal("option_baselines"),
-                "dones": stack_group("dones"),
-                "memory_h": torch.stack([
-                    self.memory_h[start, env_id, agent_id]
-                    for env_id, agent_id, start, _end in selected
-                ]),
-                "memory_c": torch.stack([
-                    self.memory_c[start, env_id, agent_id]
-                    for env_id, agent_id, start, _end in selected
-                ]),
-                "next_memory_h": stack_focal("next_memory_h"),
-                "next_memory_c": stack_focal("next_memory_c"),
-                "team_memory_h": torch.stack([
-                    self.team_memory_h[start, env_id]
-                    for env_id, _agent_id, start, _end in selected
-                ]),
-                "team_memory_c": torch.stack([
-                    self.team_memory_c[start, env_id]
-                    for env_id, _agent_id, start, _end in selected
-                ]),
-                "action_baseline_memory_h": torch.stack([
-                    self.action_baseline_memory_h[
-                        start, env_id, agent_id
-                    ]
-                    for env_id, agent_id, start, _end in selected
-                ]),
-                "action_baseline_memory_c": torch.stack([
-                    self.action_baseline_memory_c[
-                        start, env_id, agent_id
-                    ]
-                    for env_id, agent_id, start, _end in selected
-                ]),
-                "option_joint_memory_h": torch.stack([
-                    self.option_joint_memory_h[start, env_id]
-                    for env_id, _agent_id, start, _end in selected
-                ]),
-                "option_joint_memory_c": torch.stack([
-                    self.option_joint_memory_c[start, env_id]
-                    for env_id, _agent_id, start, _end in selected
-                ]),
-                "next_option_joint_memory_h": stack_group(
+                "old_option_baselines": seq.focal("option_baselines"),
+                "dones": seq.group("dones"),
+                "memory_h": seq.initial_focal("memory_h"),
+                "memory_c": seq.initial_focal("memory_c"),
+                "next_memory_h": seq.focal("next_memory_h"),
+                "next_memory_c": seq.focal("next_memory_c"),
+                "team_memory_h": seq.initial_group("team_memory_h"),
+                "team_memory_c": seq.initial_group("team_memory_c"),
+                "action_baseline_memory_h": seq.initial_focal("action_baseline_memory_h"),
+                "action_baseline_memory_c": seq.initial_focal("action_baseline_memory_c"),
+                "option_joint_memory_h": seq.initial_group("option_joint_memory_h"),
+                "option_joint_memory_c": seq.initial_group("option_joint_memory_c"),
+                "next_option_joint_memory_h": seq.group(
                     "next_option_joint_memory_h",
                 ),
-                "next_option_joint_memory_c": stack_group(
+                "next_option_joint_memory_c": seq.group(
                     "next_option_joint_memory_c",
                 ),
-                "option_baseline_memory_h": torch.stack([
-                    self.option_baseline_memory_h[
-                        start, env_id, agent_id
-                    ]
-                    for env_id, agent_id, start, _end in selected
-                ]),
-                "option_baseline_memory_c": torch.stack([
-                    self.option_baseline_memory_c[
-                        start, env_id, agent_id
-                    ]
-                    for env_id, agent_id, start, _end in selected
-                ]),
-                "focal_agent_ids": torch.tensor(
-                    [
-                        agent_id
-                        for _env_id, agent_id, _start, _end in selected
-                    ],
-                    dtype=torch.long,
-                    device=self.device,
-                ),
-                "loss_mask": loss_mask,
+                "option_baseline_memory_h": seq.initial_focal("option_baseline_memory_h"),
+                "option_baseline_memory_c": seq.initial_focal("option_baseline_memory_c"),
+                "focal_agent_ids": seq.agent.contiguous(),
+                "loss_mask": seq.valid.float(),
             }

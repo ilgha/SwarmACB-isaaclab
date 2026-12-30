@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 from pathlib import Path
 
@@ -51,7 +52,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--input-root",
-        default="analysis/dirgate_option_critic_tests",
+        default="analysis/dirgate_option_critic_tests_p6",
         help="Validation root containing raw/<condition> directories.",
     )
     parser.add_argument("--fixed-option-duration-s", type=float, default=35.0)
@@ -144,10 +145,10 @@ def _summary(values: np.ndarray) -> dict[str, float | int]:
             "ci95_high": math.nan,
         }
     mean = float(values.mean())
-    std = float(values.std(ddof=1)) if n > 1 else 0.0
+    std = float(values.std(ddof=1)) if n > 1 else math.nan
     half_width = (
         float(stats.t.ppf(0.975, n - 1) * std / math.sqrt(n))
-        if n > 1 else 0.0
+        if n > 1 else math.nan
     )
     return {
         "n": n,
@@ -221,10 +222,10 @@ def _paired_comparison(
     )
     delta = comp - ref
     n = len(delta)
-    delta_std = float(delta.std(ddof=1)) if n > 1 else 0.0
+    delta_std = float(delta.std(ddof=1)) if n > 1 else math.nan
     half_width = (
         float(stats.t.ppf(0.975, n - 1) * delta_std / math.sqrt(n))
-        if n > 1 else 0.0
+        if n > 1 else math.nan
     )
     t_result = stats.ttest_rel(comp, ref) if n > 1 else None
     if np.allclose(delta, 0.0):
@@ -281,7 +282,7 @@ def _paired_summaries(
     ]
 
 
-def _forced_option_rows(controller_rows: list[dict]) -> list[dict]:
+def _forced_option_rows(controller_rows: list[dict], episode_rows: list[dict]) -> list[dict]:
     learned = _rows_by_run(controller_rows, "oc2_learned")
     never = _rows_by_run(controller_rows, "oc2_never")
     forced = {
@@ -335,6 +336,20 @@ def _forced_option_rows(controller_rows: list[dict]) -> list[dict]:
             row[f"forced_option_{option}_mean_beta"] = float(
                 forced[option][run_index]["mean_termination_probability"]
             )
+        # Select the best fixed option without observing the test episodes.
+        # Even/odd indices refer to common, independently sampled starts.
+        episodes = {(e["condition"], e["episode_index"]): e["reward_mean"]
+                    for e in episode_rows if e["run_index"] == run_index}
+        indices = sorted(i for condition, i in episodes if condition == "oc2_learned")
+        if len(indices) >= 2:
+            validation, test = indices[::2], indices[1::2]
+            def score(condition, subset):
+                return float(np.mean([episodes[condition, i] for i in subset]))
+            chosen = max(range(6), key=lambda k: score(f"oc2_force_{k}", validation))
+            row["validation_selected_option"] = chosen
+            row["test_learned_reward"] = score("oc2_learned", test)
+            row["test_forced_reward"] = score(f"oc2_force_{chosen}", test)
+            row["test_manager_gain"] = row["test_learned_reward"] - row["test_forced_reward"]
         output.append(row)
     return output
 
@@ -354,7 +369,7 @@ def _forced_rank_summary(forced_rows: list[dict]) -> list[dict]:
         {
             "rank": rank + 1,
             "mean_reward": float(array[:, rank].mean()),
-            "std_reward": float(array[:, rank].std(ddof=1)),
+            "std_reward": float(array[:, rank].std(ddof=1)) if len(array) > 1 else math.nan,
             "median_reward": float(np.median(array[:, rank])),
         }
         for rank in range(array.shape[1])
@@ -401,7 +416,7 @@ def _boxplot(
         [plot_labels.get(item, labels[item]) for item in available],
     )
     ax.set_ylabel("Mean episode reward")
-    ax.set_title("Directional Gate Performance Across Trained Controllers")
+    ax.set_title(f"{controller_rows[0]['mission']} Performance Across Trained Controllers")
     ax.grid(axis="y", alpha=0.25)
     fig.tight_layout()
     fig.savefig(path, dpi=200)
@@ -546,20 +561,25 @@ def _write_report(
     forced_rows: list[dict],
     fixed_duration_s: float,
     episode_count: int,
+    mission: str,
+    deterministic: bool,
 ) -> None:
     tag = _duration_tag(fixed_duration_s)
     baseline_conditions = ["dandelion", "cyclamen", "oc1_learned", "oc2_learned"]
     baseline = [_lookup(condition_rows, condition) for condition in baseline_conditions]
     baseline = [row for row in baseline if row is not None]
     lines = [
-        "# Directional Gate Option-Critic Validation",
+        f"# {mission} Option-Critic Validation",
         "",
         "## Protocol",
         "",
-        f"Each of 10 independently trained checkpoints was evaluated on {episode_count} stochastic, matched scenarios. "
-        "Episodes were averaged within checkpoint before comparisons, so the trained checkpoint is the statistical unit (n=10).",
+        f"Each checkpoint was evaluated on {episode_count} matched scenario{'s' if episode_count != 1 else ''} "
+        f"with {'deterministic' if deterministic else 'stochastic'} control. "
+        "Episodes are averaged within a trained checkpoint. Pairing uses common run indices.",
         "",
-        "The battery includes Dandelion, classical Cyclamen, OC1 with its six fixed Cyclamen modules, OC2 with six learned intra-option policies, causal termination interventions, and a full-episode forced condition for every OC2 option.",
+        "Included conditions (checkpoint counts): " + ", ".join(
+            f"{r['condition_label']} ({r['num_controllers']})" for r in condition_rows
+        ) + ".",
         "",
         "## Performance",
         "",
@@ -645,20 +665,24 @@ def _write_report(
             for row in forced_rows
         )
         collapsed = int((dominant_fraction >= 0.95).sum())
-        material_composition = int((learned_minus_best > 5.0).sum())
+        gains = _finite(forced_rows, "test_manager_gain")
         lines += [
             "",
             "## Learned-Option Probe",
             "",
-            f"The learned manager minus the best single forced option is {_fmt(learned_minus_best.mean())} +/- {_fmt(learned_minus_best.std(ddof=1))} reward (median {_fmt(np.median(learned_minus_best))}). "
-            f"It beats every forced option in {int((learned_minus_best > 0).sum())}/{len(forced_rows)} controllers.",
+            "The best forced option on the same episodes is an optimistic, descriptive comparator. "
+            f"The manager beats all six in {int((learned_minus_best > 0).sum())}/{len(forced_rows)} controllers.",
+            "",
+            (f"Selecting the fixed option on even episode indices and testing on odd indices, "
+             f"mean manager gain is {_fmt(gains.mean())} across {len(gains)} controllers."
+             if gains.size else "At least two episodes are required for held-out fixed-option selection."),
             "",
             f"Relative to each controller's most-used option forced for the whole episode, the learned manager changes reward by {_fmt(learned_minus_dominant.mean())} on average. "
             f"The median dominant-option usage is {_fmt(np.median(dominant_fraction), 3)}, and the mean best-to-worst forced-option reward range is {_fmt(ranges.mean())}.",
             "",
             f"The most-used option is also the best forced option in {dominant_is_best}/{len(forced_rows)} runs. "
             f"The best forced option averages {_fmt(np.mean([row['best_forced_reward'] for row in forced_rows]))} reward, while the second-best averages only {_fmt(second_best.mean())}. "
-            f"{collapsed}/{len(forced_rows)} runs assign at least 95% of robot-time to one option, and only {material_composition}/{len(forced_rows)} obtain more than 5 reward beyond their best forced option.",
+            f"{collapsed}/{len(forced_rows)} runs assign at least 95% of robot-time to one option.",
             "",
             "Option IDs are permutation-invariant across training runs. Interpret rows within a run, or compare option ranks, rather than treating option 0 from different runs as the same behavior.",
         ]
@@ -670,22 +694,19 @@ def _write_report(
     if oc1_delta:
         lines.append(
             f"- OC1 changes reward by {_fmt(oc1_delta['mean_paired_delta'])} relative to Cyclamen "
-            f"({oc1_delta['wins']}/{oc1_delta['n_pairs']} checkpoint pairs improve). The ability to terminate is causally necessary for the learned policy, but phase 1 does not improve Directional Gate reward over classical Cyclamen."
+            f"({oc1_delta['wins']}/{oc1_delta['n_pairs']} checkpoint pairs improve)."
         )
     if oc2_delta:
         lines.append(
             f"- OC2 changes reward by {_fmt(oc2_delta['mean_paired_delta'])} relative to Cyclamen "
-            f"({oc2_delta['wins']}/{oc2_delta['n_pairs']} checkpoint pairs improve). The paired t-test is positive, but the Wilcoxon result and very large seed spread make this evidence promising rather than robust."
+            f"({oc2_delta['wins']}/{oc2_delta['n_pairs']} checkpoint pairs improve)."
         )
     if oc2_learned:
         lines.append(
             f"- OC2 exhibits a mean true-switch rate of {_fmt(oc2_learned['switch_rate_mean'], 4)}, "
             f"a mean termination rate of {_fmt(oc2_learned['termination_rate_mean'], 4)}, and "
-            f"a mean dwell of {_fmt(oc2_learned['mean_dwell_seconds_mean'])} s. This establishes temporal persistence; the forced-option probe establishes whether it reflects useful composition or collapse."
-        )
-    if forced_rows:
-        lines.append(
-            f"- OC2 termination learning is successful, but six-option discovery is usually degenerate: {collapsed}/{len(forced_rows)} runs are dominated by one option and the second-best forced option averages only {_fmt(second_best.mean())} reward. Most high-scoring runs behave like a learned flat policy selected and then retained; runs with real compositional gain are exceptions."
+            f"a mean dwell of {_fmt(oc2_learned['mean_dwell_seconds_mean'])} s. "
+            "These measures alone do not establish that composition improves reward."
         )
     lines += [
         "- A scientifically strong hierarchy requires more than high reward: reproducible performance across seeds, options with distinguishable capabilities, and a causal benefit from the learned manager or termination policy.",
@@ -693,8 +714,8 @@ def _write_report(
         "## Recommended Follow-up",
         "",
         "1. Add a per-checkpoint constant-hazard or periodic control matched to each learned policy's termination rate. This isolates state-dependent beta from termination frequency.",
-        "2. Analyze run 3 against the high-reward single-option runs: it is the clearest case where composition beats every standalone option, while most runs learn one dominant flat policy.",
-        "3. Improve cross-seed option diversity and repeatability before using these learned options as the foundation for multi-mission OC3 transfer.",
+        "2. Validate the benefit of the manager on independent test scenarios.",
+        "3. Test reuse by transferring a frozen library to a held-out mission.",
         "",
         "## Files",
         "",
@@ -719,6 +740,8 @@ def main() -> None:
 
     controller_rows: list[dict] = []
     episode_rows: list[dict] = []
+    reference = None
+    checkpoint_ids = {}
     missing = []
     for condition, label in labels.items():
         condition_dir = raw_root / condition
@@ -727,14 +750,48 @@ def main() -> None:
         if not controller_path.exists() or not episode_path.exists():
             missing.append(condition)
             continue
-        controller_rows.extend(_read_rows(controller_path, condition, label))
-        episode_rows.extend(_read_rows(episode_path, condition, label))
+        manifest_path = condition_dir / "evaluation_manifest.json"
+        if not manifest_path.exists():
+            raise ValueError(f"{condition}: no scenario manifest; re-evaluate before paired analysis")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        matched = {key: manifest[key] for key in (
+            "mission", "protocol_version", "seed", "deterministic", "decision_dt", "scenarios",
+        )}
+        if reference is not None and matched != reference:
+            raise ValueError(f"{condition}: mismatched evaluation settings or scenarios")
+        reference = matched
+        controllers = _read_rows(controller_path, condition, label)
+        episodes = _read_rows(episode_path, condition, label)
+        expected = list(enumerate(manifest["scenarios"]))
+        records = {record["run_index"]: record for record in manifest["controllers"]}
+        run_ids = {row["run_index"] for row in controllers}
+        if (len(run_ids) != len(controllers) or not expected or run_ids != set(records)
+                or run_ids != {row["run_index"] for row in episodes}):
+            raise ValueError(f"{condition}: duplicate or missing controller results")
+        for controller in controllers:
+            run = controller["run_index"]
+            rows = [e for e in episodes if e["run_index"] == run]
+            if sorted((e["episode_index"], e["scenario_id"]) for e in rows) != expected:
+                raise ValueError(f"{condition}/{run}: incomplete or mismatched episode set")
+            if any(e["checkpoint"] != controller["checkpoint"] or e["evaluation_seed"] != manifest["seed"]
+                   for e in rows):
+                raise ValueError(f"{condition}/{run}: inconsistent checkpoint or seed")
+            key = (controller["method"], run)
+            record = records[run]
+            if record["method"] != controller["method"] or record["phase"] in (3, 4):
+                raise ValueError(f"{condition}/{run}: invalid method for OC1/OC2 battery")
+            if checkpoint_ids.setdefault(key, record["sha256"]) != record["sha256"]:
+                raise ValueError(f"{condition}/{run}: interventions must use the same checkpoint")
+            if not math.isclose(controller["reward_mean"], sum(e["reward_mean"] for e in rows) / len(rows), abs_tol=1e-8):
+                raise ValueError(f"{condition}/{run}: stale controller summary")
+        controller_rows.extend(controllers)
+        episode_rows.extend(episodes)
     if not controller_rows:
         raise FileNotFoundError(f"No validation outputs found under {raw_root}")
 
     condition_rows = _condition_summaries(controller_rows, labels)
     paired_rows = _paired_summaries(controller_rows, args.fixed_option_duration_s)
-    forced_rows = _forced_option_rows(controller_rows)
+    forced_rows = _forced_option_rows(controller_rows, episode_rows)
     rank_rows = _forced_rank_summary(forced_rows)
 
     _write_rows(output_dir / "controller_results.csv", controller_rows)
@@ -769,6 +826,8 @@ def main() -> None:
         forced_rows,
         args.fixed_option_duration_s,
         min(episode_counts) if episode_counts else 0,
+        controller_rows[0]["mission"],
+        reference["deterministic"],
     )
     print(f"[OCValidationReport] Wrote {output_dir}")
     if missing:

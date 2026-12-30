@@ -7,6 +7,68 @@ This repository reimplements the SwarmACB/CASA swarm missions in Isaac Lab. It
 uses 20 simulated e-puck robots in a shared dodecagonal arena and trains the
 collective behavior with MA-POCA (Multi-Agent POsthumous Credit Assignment).
 
+## Protocol p6
+
+Start new experiments from fresh weights. The previous simulator had invisible
+gate walls in XOR and retained wheel commands on reset. New default paths add
+`_p6` (before `_hpc_<seed>` on Lyra). Explicit output paths are used verbatim:
+choose new ones. Old controllers remain playable but their training states and
+OC3 libraries cannot resume or transfer into this protocol. Re-evaluating an
+old policy in the corrected environment is not equivalent to retraining it.
+
+The default follows the available Unity implementation: policy every five
+10 Hz ticks, bootstrap at benchmark deadlines, and POCA critic dimensions
+inherited from the actor unless explicitly configured. These are **not**
+claims of exact manuscript replication. For controlled Homing comparisons,
+change one factor at a time, keeping seeds, observations and budget fixed:
+
+```bash
+python scripts/train.py --config configs/Homing_cyclamen.yaml --headless --seed 0
+python scripts/train.py --config configs/Homing_cyclamen.yaml --headless --seed 0 --deadline-mode terminal
+python scripts/train.py --config configs/Homing_cyclamen.yaml --headless --seed 0 --critic-profile paper
+```
+
+`--deadline-mode terminal` ends the return at the scored deadline; ordinary
+rollout boundaries still bootstrap. The default `interrupted` uses pre-reset
+state for the bootstrap. Both single-task and OC3 launchers accept this flag.
+`--critic-profile paper` is a POCA-only architecture ablation: four attention
+heads, width 128, two 128-unit ReLU layers after attention, no critic LSTM.
+The actor is unchanged, as are the entity embeddings and attention block.
+The corresponding YAML keys are `environment.deadline_mode` and
+`critic_settings.profile`. Default paths distinguish the paper and terminal
+ablations. A decision period must divide the episode clock exactly.
+
+## Faster Headless Training
+
+Use `--fast-env` with `scripts/train.py`, `scripts/train_oc3.py` or `scripts/train_oc4.py` on CUDA.
+It replays the original kinematics, collision, sensor and scoring kernels
+between synchronized episode boundaries. IsaacLab still starts, handles
+resets and captures pre-reset bootstrap observations. The Kit clock and
+scene do not advance on replayed ticks. Only use this for the five headless
+kinematic benchmarks, not GUI, cameras, events or PhysX-controlled bodies.
+Omit the flag for ordinary IsaacLab stepping.
+
+For classical Cyclamen and fixed-option OC1, `--batched-lstm` also processes
+each padded actor training sequence in one call. Sequences stop at resets.
+The objectives and masks are unchanged, but floating-point rounding can
+change the trajectory of a long run. Leave this flag off for strict
+checkpoint comparisons. OC2 and OC3 already train on whole sequences.
+The local Homing pilot accepts both flags. Neither flag changes the output
+paths, training budget, number of environments or decision period.
+
+```bash
+python scripts/train.py --config configs/Homing_cyclamen.yaml --headless --fast-env --batched-lstm --seed 0 --log_dir runs/Homing_fast_p6_0 --checkpoint_dir checkpoints/Homing_fast_p6_0
+python scripts/train.py --config configs/OC_Homing_cyclamen.yaml --headless --fast-env --batched-lstm --seed 0 --log_dir runs/OC_Homing_fast_p6_0 --checkpoint_dir checkpoints/OC_Homing_fast_p6_0
+```
+
+To compare replay and ordinary stepping with identical inputs and CUDA RNG
+state over two short episodes, run one mission per process:
+
+```bash
+python scripts/validate_fast_env.py DirGate
+python scripts/validate_fast_env.py Foraging --continuous
+```
+
 ## Implemented Missions
 
 All five benchmark missions are available as Gymnasium tasks:
@@ -144,11 +206,11 @@ checkpoints are rejected for resume, but their managers remain usable in play
 and evaluation scripts. Run from fresh weights in new output directories:
 
 ```bash
-python scripts/train.py --config configs/OC_DirGate_cyclamen.yaml --headless --log_dir runs/OC_DirGate_cyclamen_v8_local --checkpoint_dir checkpoints/OC_DirGate_cyclamen_v8_local
+python scripts/train.py --config configs/OC_DirGate_cyclamen.yaml --headless --log_dir runs/OC_DirGate_cyclamen_v8_p6_local --checkpoint_dir checkpoints/OC_DirGate_cyclamen_v8_p6_local
 ```
 
 The five `scripts/hpc/train_oc_<mission>.slurm` launchers now write to
-`OC_<mission>_cyclamen_v8_hpc_<seed>` to preserve the earlier OC1 results.
+`OC_<mission>_cyclamen_v8_p6_hpc_<seed>` to preserve the earlier OC1 results.
 These version numbers are specific to each trainer: corrected OC1 uses schema
 8, and corrected OC2 uses schema 7. Compare fresh seeds for both methods;
 corrected training signals do not guarantee a higher score or diverse options.
@@ -304,7 +366,7 @@ schema 6, cannot resume this objective. Their actors remain playable for
 comparison. Start a fresh six-option run, without `--checkpoint`:
 
 ```bash
-python scripts/train.py --config configs/OC2_Foraging_cyclamen.yaml --headless --log_dir runs/OC2_Foraging_cyclamen_aoc_v7_local --checkpoint_dir checkpoints/OC2_Foraging_cyclamen_aoc_v7_local
+python scripts/train.py --config configs/OC2_Foraging_cyclamen.yaml --headless --log_dir runs/OC2_Foraging_cyclamen_aoc_v7_p6_local --checkpoint_dir checkpoints/OC2_Foraging_cyclamen_aoc_v7_p6_local
 ```
 
 Use a new output directory for each repeat. All OC2/OC2-2 mission configs retain
@@ -373,20 +435,20 @@ sbatch scripts/hpc/train_oc2_mini_foraging.slurm
 sbatch scripts/hpc/train_oc2_mini_sheltering.slurm
 ```
 
-These launchers use distinct `OC2-mini_<Mission>_cyclamen_v1_hpc_<seed>` run and
+These launchers use distinct `OC2-mini_<Mission>_cyclamen_v1_p6_hpc_<seed>` run and
 checkpoint directories, and the existing common launcher without extra retries.
 
 Playback automatically reconstructs mini from its checkpoint:
 
 ```bash
-python scripts/play.py --config configs/OC2-mini_Foraging_cyclamen.yaml --checkpoint checkpoints/OC2-mini_Foraging_cyclamen/option_critic_2_final.pt
+python scripts/play.py --config configs/OC2-mini_Foraging_cyclamen.yaml --checkpoint checkpoints/OC2-mini_Foraging_cyclamen_p6/option_critic_2_final.pt
 ```
 
 The existing evaluator also loads mini through the OC2 interface. Keep its
 outputs separate from full OC2:
 
 ```bash
-python scripts/evaluate_behavior_time.py --mission foraging --methods oc2 --oc2-config configs/OC2-mini_Foraging_cyclamen.yaml --oc2-pattern "OC2-mini_Foraging_cyclamen_v1_hpc_{index}/option_critic_2_final.pt" --num-runs 10 --episodes-per-checkpoint 20 --output-dir analysis/oc2_mini_foraging
+python scripts/evaluate_behavior_time.py --mission foraging --methods oc2 --oc2-config configs/OC2-mini_Foraging_cyclamen.yaml --oc2-pattern "OC2-mini_Foraging_cyclamen_v1_p6_hpc_{index}/option_critic_2_final.pt" --num-runs 10 --episodes-per-checkpoint 20 --output-dir analysis/oc2_mini_foraging
 ```
 
 Run `python scripts/validate_oc2_mini.py` for memory-independence, gradient-path,
@@ -450,18 +512,141 @@ sbatch scripts/hpc/train_oc2_nano_foraging.slurm
 sbatch scripts/hpc/train_oc2_nano_sheltering.slurm
 ```
 
-Run/checkpoint directories are `OC2-nano_<Mission>_cyclamen_v1_hpc_<seed>`;
+Run/checkpoint directories are `OC2-nano_<Mission>_cyclamen_v1_p6_hpc_<seed>`;
 these launchers use the unchanged shared HPC launcher. Playback and evaluation:
 
 ```bash
-python scripts/play.py --config configs/OC2-nano_Foraging_cyclamen.yaml --checkpoint checkpoints/OC2-nano_Foraging_cyclamen/option_critic_2_final.pt
-python scripts/evaluate_behavior_time.py --mission foraging --methods oc2 --oc2-config configs/OC2-nano_Foraging_cyclamen.yaml --oc2-pattern "OC2-nano_Foraging_cyclamen_v1_hpc_{index}/option_critic_2_final.pt" --num-runs 10 --episodes-per-checkpoint 20 --output-dir analysis/oc2_nano_foraging
+python scripts/play.py --config configs/OC2-nano_Foraging_cyclamen.yaml --checkpoint checkpoints/OC2-nano_Foraging_cyclamen_p6/option_critic_2_final.pt
+python scripts/evaluate_behavior_time.py --mission foraging --methods oc2 --oc2-config configs/OC2-nano_Foraging_cyclamen.yaml --oc2-pattern "OC2-nano_Foraging_cyclamen_v1_p6_hpc_{index}/option_critic_2_final.pt" --num-runs 10 --episodes-per-checkpoint 20 --output-dir analysis/oc2_nano_foraging
 ```
 
 Run `python scripts/validate_oc2_nano.py` for affine-map, gradient isolation,
 memory independence, config, checkpoint/resume, and counterfactual update tests.
 Lower motor capacity is an experiment, not a guarantee of useful diversity.
 Compare reward and option/termination interventions across seeds against mini.
+
+## OC4: Reusable Recurrent Options
+
+OC4 tests whether a library trained with **repeatedly replaced managers**
+transfers better than OC3's library trained with persistent managers. It is
+inspired by the warmup/joint schedule in Frans et al., *Meta Learning Shared
+Hierarchies*, not an exact reproduction or a MAML gradient through adaptation.
+We keep parallel missions, decentralized robots, counterfactual swarm credit,
+and (by default) learned call-and-return terminations.
+
+- Shared across missions: six attention-masked recurrent wheel policies,
+  including the recurrent mask path and action standard deviations. They see
+  local sensors, not a mission ID, manager hidden state, or privileged critic input.
+- Private per mission: a recurrent manager, option selection heads, six
+  termination heads, and training critics. The manager reads its own local
+  context and detached option features. Manager losses cannot directly alter
+  the wheels. The library learns from the intra-option wheel objective, action
+  entropy and attention regularizers, with equal weighting across missions.
+- At each cycle start we initialize fresh private weights, optimizers, PopArt
+  statistics, exploration and episode histories. The library and its central
+  Adam state persist. During warmup only the private components train. During
+  joint training both groups learn. No constraint forces all six options into use.
+
+### OC4-PPO: option selection
+
+The original OC4 uses epsilon-soft selection from learned local option values.
+Pass `--option-selector ppo` for a categorical PPO manager instead. This works
+both for training the shared library and for learning a fresh manager on a
+frozen library. It does not change wheel policies or the termination objective.
+
+- PPO uses the stored probability of the chosen option and the collective
+  return minus the focal robot's counterfactual option baseline. Advantages
+  are normalized over actual selections in each mission rollout. Initial
+  choices and reselecting the same option count; holds and padding do not.
+- The selector uses the PPO clip and entropy schedules, not epsilon-greedy
+  exploration. Its logits are not PopArt values. The joint option critic still
+  supplies termination credit. The actor KL guard checks both wheels and selector.
+- Compare `Environment/Cumulative Reward`, `OC4/option_approx_kl`,
+  `OC4/option_entropy`, `OC4/selection_events` and `OC4/actual_option_change_rate`.
+  A selection need not change the active option.
+
+For the paired Lyra experiment, **reuse the original ten source libraries**.
+This trains only the private components for 180M decisions per seed:
+
+```bash
+sbatch --job-name=oc4_ppo_toForaging scripts/hpc/transfer_oc4_foraging.slurm ppo
+```
+
+The array reads the original `OC4_cyclamen_without_Foraging_p6_hpc_<seed>`
+archive at 120M and writes `OC4_PPO_cyclamen_to_Foraging_p6_hpc_<seed>`.
+Omitting `ppo` selects the original baseline. To test PPO **during source
+training** separately, use `sbatch scripts/hpc/train_oc4.slurm Foraging ppo`.
+For local runs, add `--option-selector ppo` to the examples below, including
+on resume. Default paths include `_ppo`; choose distinct explicit paths.
+Manager checkpoints are not interchangeable, but the library format is unchanged.
+
+### DirGate + XOR pilot
+
+Run from the repository root in the Isaac Lab environment:
+
+```bash
+python scripts/train_oc4.py --missions DirGate XOR --fast-env --seed 0 --dry-run
+python scripts/train_oc4.py --missions DirGate XOR --fast-env --seed 0
+tensorboard --logdir runs/OC4_cyclamen_p6_s0_on_DirGate_XOR
+```
+
+[OC4 configuration](configs/OC4_cyclamen.yaml) defaults to 2 environments x
+20 robots x 500 policy decisions = 20,000 robot decisions per mission per
+round. **Six cycles of 200 warmup + 800 joint rounds** give 120M decisions
+per mission (24M warmup, 96M joint), 240M total in the pilot. These are
+experimental settings. Set `--warmup-rounds`, `--joint-rounds` and
+`--steps-per-mission` together for other whole-cycle budgets. For a clock-based
+ablation, add `--fixed-option-steps 10` (reselect every 5 simulated seconds,
+possibly the same option). This removes the learned termination heads.
+
+Use `--stop-after-rounds N` to pause, then repeat the same command without
+the stop flag and add `--resume-latest`. Resume restores weights, optimizers,
+random states and counters from `oc4_latest.pt`, but starts new simulator episodes.
+Do not use OC3 bundles or inference exports for resume. The per-mission
+TensorBoard axes count robot decisions; the shared axis sums over missions.
+Look at `Environment/Cumulative Reward`, `OC4/cycle`, `OC4/library_frozen`,
+`OC4/effective_executed_options` and `OC4/actual_option_change_rate`.
+Compare the same phase across cycles: immediate post-reset dips are expected.
+
+### Paired diagnostics
+
+The campaign archives the library and mission policies every 100 rounds
+(2M decisions per mission), at phase boundaries and at completion. These
+survive rolling checkpoint cleanup. Compare snapshots on identical layouts
+with the manager, each robot holding its initially chosen option, and all
+robots forced to each of the six options separately:
+
+```bash
+python scripts/evaluate_oc4.py --checkpoint-dir checkpoints/OC4_cyclamen_p6_s0_on_DirGate_XOR --mission XOR --steps 64000000 120000000 --scenarios 32 --output analysis/oc4_xor_s0
+```
+
+Omit `--steps` for the final export. The output directory must be new.
+`episodes.csv` includes the paired manager-minus-control score for each
+scenario. Score is raw group return, except for XOR where it is divided by
+the number of simulation ticks. `protocol.json` records hashes and settings.
+These controls test whether selection and switching help at a checkpoint.
+They do not by themselves establish why a training curve declined.
+
+### Held-out transfer
+
+To test the actual four-to-one hypothesis, train a **new library excluding**
+the target. A two-source pilot is not a full fold. For example:
+
+```bash
+python scripts/train_oc4.py --exclude Homing --fast-env --seed 0 --log_dir runs/OC4_noHoming_p6_s0 --checkpoint_dir checkpoints/OC4_noHoming_p6_s0
+python scripts/train_oc4.py --missions Homing --transfer checkpoints/OC4_noHoming_p6_s0/option_library.pt --fast-env --seed 0 --log_dir runs/OC4_toHoming_p6_s0 --checkpoint_dir checkpoints/OC4_toHoming_p6_s0
+python scripts/play.py --config configs/OC2_Homing_cyclamen.yaml --checkpoint checkpoints/OC4_toHoming_p6_s0/Homing/option_critic_2_final.pt
+```
+
+Transfer rejects a mission listed in the library's source set. The shared
+weights stay frozen for the entire target budget. Only a **single fresh**
+manager, its terminations and training critics learn, without cycle resets.
+Resume transfer using the target command with `--resume-latest` in place of
+`--transfer PATH`. Use a separate output directory per source set and seed.
+Repeat for each held-out mission. Choose the source budget or snapshot
+**without looking at the target**. Compare target learning curves at matched
+budgets with frozen OC3 and random-library controls across training seeds.
+Run `python scripts/validate_oc4.py` for the CPU regression checks.
 
 ## OC3 v2: Full Recurrent Options
 
@@ -512,10 +697,10 @@ not establish learning quality or a speedup. Profile before starting the array.
 python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --dry-run
 
 # Two-mission execution test; same library version and equal samples per mission.
-python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --missions XOR Foraging --steps-per-mission 8000 --rollout-steps 100 --headless --log_dir runs/OC3_recurrent_smoke --checkpoint_dir checkpoints/OC3_recurrent_smoke
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --missions XOR Foraging --steps-per-mission 8000 --rollout-steps 100 --headless --log_dir runs/OC3_recurrent_smoke_p6 --checkpoint_dir checkpoints/OC3_recurrent_smoke_p6
 
 # Leave Directional Gate unseen for later frozen-library transfer.
-python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --exclude DirGate --headless --log_dir runs/OC3_recurrent_without_DirGate --checkpoint_dir checkpoints/OC3_recurrent_without_DirGate
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --exclude DirGate --headless --log_dir runs/OC3_recurrent_without_DirGate_p6 --checkpoint_dir checkpoints/OC3_recurrent_without_DirGate_p6
 
 # HPC pilot (one seed), then the ten-seed array. mkdir is needed before sbatch.
 mkdir -p logs
@@ -526,7 +711,7 @@ sbatch --array=1-9 scripts/hpc/train_oc3_recurrent.slurm DirGate
 ```
 
 The new Slurm script uses the fixed HPC folder for its shared launcher, distinct
-`OC3_cyclamen_v2_recurrent[_without_<mission>]_hpc_<seed>` directories, and
+`OC3_cyclamen_v2_recurrent[_without_<mission>]_p6_hpc_<seed>` directories, and
 `--resume-latest`. Resubmitting an unfinished seed restores its latest completed
 round. **Do not run two jobs for the same seed/output directory concurrently.**
 It does not submit continuation jobs automatically. A 72-hour Slurm allocation
@@ -551,7 +736,7 @@ claiming a multi-task benefit; also report total experience across all missions.
 
 ```bash
 # Freeze every recurrent motor/attention parameter; train only the new task heads/critics.
-python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --missions DirGate --transfer checkpoints/OC3_recurrent_without_DirGate/option_library.pt --headless --log_dir runs/OC3_recurrent_transfer_DirGate --checkpoint_dir checkpoints/OC3_recurrent_transfer_DirGate
+python scripts/train_oc3.py --config configs/OC3_recurrent_cyclamen.yaml --missions DirGate --transfer checkpoints/OC3_recurrent_without_DirGate_p6/option_library.pt --headless --log_dir runs/OC3_recurrent_transfer_DirGate_p6 --checkpoint_dir checkpoints/OC3_recurrent_transfer_DirGate_p6
 
 python scripts/validate_oc3_recurrent.py
 tensorboard --logdir runs
@@ -627,10 +812,10 @@ python scripts/train_oc3.py --dry-run
 python scripts/train_oc3.py --headless
 
 # Transfer fold: learn the library without Directional Gate.
-python scripts/train_oc3.py --exclude DirGate --headless --log_dir runs/OC3_without_DirGate --checkpoint_dir checkpoints/OC3_without_DirGate
+python scripts/train_oc3.py --exclude DirGate --headless --log_dir runs/OC3_without_DirGate_p6 --checkpoint_dir checkpoints/OC3_without_DirGate_p6
 
 # Short two-mission execution check, not a learning-performance experiment.
-python scripts/train_oc3.py --missions DirGate Foraging --steps-per-mission 8000 --rollout-steps 200 --headless --log_dir runs/OC3_smoke --checkpoint_dir checkpoints/OC3_smoke
+python scripts/train_oc3.py --missions DirGate Foraging --steps-per-mission 8000 --rollout-steps 200 --headless --log_dir runs/OC3_smoke_p6 --checkpoint_dir checkpoints/OC3_smoke_p6
 ```
 
 ### Resume and Transfer
@@ -647,7 +832,7 @@ accidental fresh starts.
 contract. For Phase 4, freeze it and train new task-specific networks:
 
 ```bash
-python scripts/train_oc3.py --missions DirGate --transfer checkpoints/OC3_without_DirGate/option_library.pt --headless --log_dir runs/OC3_transfer_DirGate --checkpoint_dir checkpoints/OC3_transfer_DirGate
+python scripts/train_oc3.py --missions DirGate --transfer checkpoints/OC3_without_DirGate_p6/option_library.pt --headless --log_dir runs/OC3_transfer_DirGate_p6 --checkpoint_dir checkpoints/OC3_transfer_DirGate_p6
 ```
 
 The transfer command rejects a mission already used to learn the source library.
@@ -670,7 +855,7 @@ sbatch scripts/hpc/train_oc3.slurm
 sbatch scripts/hpc/train_oc3.slurm DirGate
 
 python scripts/validate_oc3.py
-tensorboard --logdir runs/OC3_cyclamen_v1
+tensorboard --logdir runs/OC3_cyclamen_v1_p6
 ```
 
 Task subdirectories log unscaled episode/group returns, option usage, mean termination
@@ -819,12 +1004,12 @@ Submit ten independent Phase 2 designs per mission on the cluster with
 sbatch scripts/hpc/train_oc2_dirgate.slurm
 ```
 
-The corrected launchers write to `OC2_<mission>_cyclamen_aoc_v7_hpc_<seed>`
+The corrected launchers write to `OC2_<mission>_cyclamen_aoc_v7_p6_hpc_<seed>`
 run and checkpoint directories so their fresh experiments cannot mix with
 legacy OC2 TensorBoard events or checkpoints.
 
 The OC2-2 launchers follow `scripts/hpc/train_oc2_2_<mission>.slurm` and write
-to `OC2-2_<mission>_cyclamen_aoc_v7_hpc_<seed>`. For example:
+to `OC2-2_<mission>_cyclamen_aoc_v7_p6_hpc_<seed>`. For example:
 
 ```bash
 sbatch scripts/hpc/train_oc2_2_dirgate.slurm
@@ -862,9 +1047,9 @@ python scripts/train.py --config configs/OC2_Sheltering_cyclamen.yaml --headless
 Evaluate the full IsaacLab environment exactly:
 
 ```bash
-python scripts/play.py --config configs/DirGate_cyclamen.yaml --checkpoint checkpoints/DirGate_cyclamen/poca_final.pt --exact-env --num_envs 1 --num_episodes 10 --deterministic
-python scripts/play.py --config configs/OC_DirGate_cyclamen.yaml --checkpoint checkpoints/OC_DirGate_cyclamen/option_critic_final.pt --exact-env --num_envs 1 --num_episodes 10
-python scripts/play.py --config configs/OC2_DirGate_cyclamen.yaml --checkpoint checkpoints/OC2_DirGate_cyclamen/option_critic_2_final.pt --exact-env --num_envs 1 --num_episodes 10
+python scripts/play.py --config configs/DirGate_cyclamen.yaml --checkpoint checkpoints/DirGate_cyclamen_p6/poca_final.pt --exact-env --num_envs 1 --num_episodes 10 --deterministic
+python scripts/play.py --config configs/OC_DirGate_cyclamen.yaml --checkpoint checkpoints/OC_DirGate_cyclamen_p6/option_critic_final.pt --exact-env --num_envs 1 --num_episodes 10
+python scripts/play.py --config configs/OC2_DirGate_cyclamen.yaml --checkpoint checkpoints/OC2_DirGate_cyclamen_p6/option_critic_2_final.pt --exact-env --num_envs 1 --num_episodes 10
 ```
 
 Use stochastic playback for the primary Option-Critic evaluation. Its learned
@@ -878,8 +1063,8 @@ policy inference across all robots, and updates the visible swarm through one
 USD point instancer:
 
 ```bash
-python scripts/play.py --config configs/Sheltering_cyclamen.yaml --checkpoint checkpoints/Sheltering_cyclamen/poca_final.pt --deterministic
-python scripts/play.py --config configs/Sheltering_cyclamen.yaml --checkpoint checkpoints/Sheltering_cyclamen/poca_final.pt --show-sensors --sensor-robot 0 --deterministic
+python scripts/play.py --config configs/Sheltering_cyclamen.yaml --checkpoint checkpoints/Sheltering_cyclamen_p6/poca_final.pt --deterministic
+python scripts/play.py --config configs/Sheltering_cyclamen.yaml --checkpoint checkpoints/Sheltering_cyclamen_p6/poca_final.pt --show-sensors --sensor-robot 0 --deterministic
 ```
 
 `--fast-viewer` remains as a compatibility alias. Use `--exact-env` whenever
@@ -896,9 +1081,36 @@ python scripts/evaluate_behavior_time.py --mission foraging --checkpoint-root ch
 python scripts/evaluate_behavior_time.py --mission sheltering --checkpoint-root checkpoints
 ```
 
-This writes CSV summaries and plots under `analysis/<mission>_behavior_time/`.
-If `poca_final.pt` or `option_critic_final.pt` is missing for a run, the script
-falls back to the latest numbered checkpoint in that run directory.
+The default directory is `analysis/<mission>_behavior_time_p6_<methods>/`.
+Use separate output directories for ablations. The evaluator writes a
+checkpoint and scenario manifest, verifies task, controller type, clock and
+budget, and requires final checkpoints by default. `--expected-revision SHA`
+also checks the training commit. Use `--allow-partial` only for exploratory
+measurements with a different budget or fallback to a numbered save.
+For archived models, specify `--allow-legacy` **and** their original patterns:
+
+```bash
+python scripts/evaluate_behavior_time.py --mission dirgate --allow-legacy --classical-pattern "DirGate_cyclamen_hpc_{index}/poca_final.pt" --oc-pattern "OC_DirGate_cyclamen_v8_hpc_{index}/option_critic_final.pt" --output-dir analysis/dirgate_archived_on_p6
+```
+
+For matched comparisons use the same seed, episode count and device. The
+evaluator repeats the same starts for every controller, uses independent
+streams for packet loss, turn durations and policy sampling, and hashes
+starting poses as `scenario_id`. The batch size is reduced to an exact divisor
+of the controller count when necessary. Use the exact registered simulator
+for measurements; the fast GUI is a separate qualitative preview.
+
+Switch rate counts changed IDs divided by eligible transitions, not decisions.
+First choices and episode resets are excluded. Termination can reselect the
+same ID; only an actual change ends a dwell segment. A 120 s trial with 20
+robots and 240 decisions each has 4,780 eligible transitions. Dwell includes
+the final segment and is measured in simulated seconds. Training duration
+metrics use decisions and clip segments at rollout boundaries. OC2 selector
+KL and greedy flips compare frozen and current Q selectors at the collection
+epsilon; KL uses a numerical floor at zero exploration. The PPO stop remains
+based on wheel-action KL. Effective selector count is distinct from the
+effective count computed from executed option occupancy.
+
 For speed, controller and episode replicas are evaluated concurrently in one
 vectorized IsaacLab environment. Use `--episodes-per-checkpoint N` for repeated
 matched scenarios and `--batch-size N` to limit concurrent controllers. The
@@ -913,18 +1125,21 @@ Run the complete Directional Gate Option-Critic validation battery with 20
 matched stochastic episodes for each of 10 checkpoints:
 
 ```bash
-python scripts/run_option_critic_validation.py --mission dirgate --checkpoint-root checkpoints --output-root analysis/dirgate_option_critic_tests
+python scripts/run_option_critic_validation.py --mission dirgate --checkpoint-root checkpoints --output-root analysis/dirgate_option_critic_tests_p6
 ```
 
 The battery evaluates Dandelion, Cyclamen, learned/disabled/fixed termination
 for OC1 and OC2, and all six OC2 options forced for a complete episode. Each
 condition is isolated under `raw/`; consolidated tables, figures, paired tests,
-and `REPORT.md` are written under `report/`. Add `--skip-existing` to resume
+and `REPORT.md` are written under `report/`. The report checks scenario IDs
+and separates best-option selection (even episode indices) from testing
+(odd indices). Its same-sample best forced option is descriptive only.
+Use at least two episodes for the split. Add `--skip-existing` to resume
 without rerunning completed conditions. Rebuild only the consolidated report
 with:
 
 ```bash
-python scripts/report_option_critic_validation.py --input-root analysis/dirgate_option_critic_tests
+python scripts/report_option_critic_validation.py --input-root analysis/dirgate_option_critic_tests_p6
 ```
 
 GUI playback keeps normal viewport fidelity by default: native resolution,
@@ -950,10 +1165,10 @@ Use these flags when you need a more aggressive speed profile:
 
 ```bash
 # Faster GUI if the viewport is still lagging
-python scripts/play.py --config configs/DirGate_dandelion.yaml --checkpoint checkpoints/DirGate_dandelion/poca_final.pt --gui-performance-preset fast --gui-resolution 640x360 --gui-texture-budget 0.25 --sim-hz 60 --deterministic
+python scripts/play.py --config configs/DirGate_dandelion.yaml --checkpoint checkpoints/DirGate_dandelion_p6/poca_final.pt --gui-performance-preset fast --gui-resolution 640x360 --gui-texture-budget 0.25 --sim-hz 60 --deterministic
 
 # Maximum viewport speed, at the cost of material/color fidelity
-python scripts/play.py --config configs/DirGate_dandelion.yaml --checkpoint checkpoints/DirGate_dandelion/poca_final.pt --gui-performance-preset fast --gui-disable-materials --gui-resolution 640x360 --sim-hz 60 --deterministic
+python scripts/play.py --config configs/DirGate_dandelion.yaml --checkpoint checkpoints/DirGate_dandelion_p6/poca_final.pt --gui-performance-preset fast --gui-disable-materials --gui-resolution 640x360 --sim-hz 60 --deterministic
 ```
 
 The same GUI flags work with `scripts/manual_control_isaac.py`. If Isaac Sim
@@ -1041,7 +1256,7 @@ behaviors:
       episode_length_s: 180.0
 ```
 
-For paper-runtime parity, one Isaac environment update reproduces one Unity
+For Unity-source timing, one Isaac environment update reproduces one Unity
 `FixedUpdate` displacement and the policy action is retained for five updates.
 This matches the serialized Epuck `DecisionRequester` (`DecisionPeriod: 5`) and
 the archived training logs, which report 239/359 completed policy decisions for
@@ -1140,14 +1355,14 @@ behaviors:
       num_heads: 4
 ```
 
-Paper-parity version 5 is the Unity-matched timing and architecture for
+Protocol p6 retains the default Unity-derived timing and architecture for
 classical Cyclamen and Phase 1. OC2 architecture version 4 is its hierarchical extension:
 all actor, option, and critic paths use `128 x 1`, and learned intra-option
 policies independently produce the two primitive wheel commands. No predefined
 Cyclamen behavior module is called by OC2. Training checkpoints use schema
 version 7. Older actors can still be viewed, but older training schemas cannot
 be resumed as version-4/schema-7 training. Start corrected OC2 runs from fresh
-weights and keep them in the `_aoc_v7_hpc_` run directories.
+weights and keep them in the `_aoc_v7_p6_hpc_` run directories.
 
 Before submitting the full HPC matrix, run the dependency-light parity audit:
 
@@ -1158,7 +1373,7 @@ python scripts/validate_oc2_training.py
 python scripts/validate_oc1_training.py
 ```
 
-The first command validates all 40 YAML files, experiment budgets, resolved
+The first command validates 50 single-task, two OC3 and one OC4 YAML files, experiment budgets, resolved
 network sizes, recurrent semantics, and sensitive mission constants. The OC2
 validator additionally checks tensor shapes, recurrent step/sequence parity,
 attention gradients to all option outputs, two- and six-option continuous wheel

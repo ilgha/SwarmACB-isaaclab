@@ -33,13 +33,16 @@ from .learned_option_critic_networks import (
     LEARNED_OPTION_CRITIC_VERSION,
     REACTIVE_OPTION_CRITIC_VERSION,
     LINEAR_OPTION_CRITIC_VERSION,
+    META_OPTION_CRITIC_VERSION,
+    PPO_META_OPTION_CRITIC_VERSION,
     LearnedOptionActor,
     option_transition_probs,
     termination_objective,
 )
-from .network_config import PAPER_PARITY_VERSION
+from .network_config import PAPER_PARITY_VERSION, check_resume_protocol, training_protocol
 from .poca_networks import POCACritic
 from .poca_trainer import (
+    option_event_metrics,
     PolynomialDecay,
     trust_region_value_loss,
 )
@@ -166,10 +169,20 @@ class LearnedOptionCriticConfig:
     min_log_std: float = -2.5
     max_log_std: float = 0.0
     option_selector_temperature: float = 1.0
+    ppo_selector: bool = False
 
     # Logging.
     log_dir: str = "runs/learned_option_critic"
     buffer_size_hint: int = 0
+
+    def enable_ppo_selector(self):
+        """Replace local Q regression and epsilon exploration with a categorical policy."""
+        self.ppo_selector = True
+        self.selector_coef = 1.0
+        self.local_option_value_coef = 0.0
+        self.option_epsilon_start = self.option_epsilon_final = 0.0
+        self.option_epsilon_schedule = "constant"
+        self.option_selector_temperature = 1.0
 
 
 class LearnedOptionCriticTrainer:
@@ -180,6 +193,10 @@ class LearnedOptionCriticTrainer:
 
     @property
     def checkpoint_version(self) -> int:
+        if self.actor.ppo_selector:
+            return PPO_META_OPTION_CRITIC_VERSION
+        if self.actor.private_manager:
+            return META_OPTION_CRITIC_VERSION
         if self.cfg.linear_intra_options:
             return LINEAR_OPTION_CRITIC_VERSION
         return (
@@ -191,9 +208,14 @@ class LearnedOptionCriticTrainer:
         self,
         env,
         cfg: LearnedOptionCriticConfig | None = None,
+        *,
+        private_manager: bool = False,
+        fixed_option_steps: int = 0,
     ):
         self.env = env
         self.cfg = cfg or LearnedOptionCriticConfig()
+        if self.cfg.ppo_selector and not private_manager:
+            raise ValueError("Categorical PPO selection requires an OC4 private manager")
         self.unwrapped = env.unwrapped
         self.device = torch.device(self.unwrapped.device)
         self.num_envs = self.unwrapped.scene.num_envs
@@ -317,6 +339,8 @@ class LearnedOptionCriticTrainer:
             f"decision_period={self.decision_period}"
         )
         print(
+            "[LearnedOC] OC4: private categorical PPO selector at option boundaries"
+            if cfg.ppo_selector else
             "[LearnedOC] AOC policy: epsilon-soft attended Q_Omega values; "
             "termination and continuous intra-option policies consume the "
             "same attended local sensor features"
@@ -330,6 +354,12 @@ class LearnedOptionCriticTrainer:
             "option fixed"
         )
 
+        self._initialize_models(private_manager, fixed_option_steps)
+        self._initialize_rollout()
+
+    def _initialize_models(self, private_manager, fixed_option_steps):
+        """Create fresh actor, critics and optimizer state without rebuilding Isaac."""
+        cfg = self.cfg
         self.actor = LearnedOptionActor(
             obs_dim=self.obs_dim,
             act_dim=self.act_dim,
@@ -348,10 +378,12 @@ class LearnedOptionCriticTrainer:
             max_log_std=cfg.max_log_std,
             option_selector_temperature=cfg.option_selector_temperature,
             separate_selector=False,
-            epsilon_greedy_selector=True,
+            epsilon_greedy_selector=not cfg.ppo_selector,
             squash_actions=False,
             reactive_intra_options=cfg.reactive_intra_options,
             linear_intra_options=cfg.linear_intra_options,
+            private_manager=private_manager,
+            fixed_option_steps=fixed_option_steps,
         ).to(self.device)
         if cfg.linear_intra_options:
             print(
@@ -446,6 +478,8 @@ class LearnedOptionCriticTrainer:
         self.reference_actor.requires_grad_(False)
         self.reference_actor.flatten_recurrent_parameters()
 
+    def _initialize_rollout(self):
+        cfg = self.cfg
         actor_batch = self.num_envs * self.num_agents
         self.actor_memory_h, self.actor_memory_c = self.actor.initial_state(
             actor_batch,
@@ -605,13 +639,16 @@ class LearnedOptionCriticTrainer:
         )
         print(f"[LearnedOC] TensorBoard -> {cfg.log_dir}")
 
-    def _apply_schedules(self):
+    def _apply_schedules(self, private_step=None):
+        # OC4 reinitializes task optimizers and exploration each cycle.
+        # The coordinator keeps its own uninterrupted library LR schedule.
+        step = self.global_step if private_step is None else private_step
         if self.lr_schedule is not None:
-            self.current_lr = self.lr_schedule.get(self.global_step)
+            self.current_lr = self.lr_schedule.get(step)
             for group in self.critic_optimizer.param_groups:
                 group["lr"] = self.current_lr
         if self.actor_lr_schedule is not None:
-            base_actor_lr = self.actor_lr_schedule.get(self.global_step)
+            base_actor_lr = self.actor_lr_schedule.get(step)
         else:
             base_actor_lr = self.cfg.actor_lr
         self.current_base_actor_lr = base_actor_lr
@@ -619,12 +656,12 @@ class LearnedOptionCriticTrainer:
         for group in self.actor_optimizer.param_groups:
             group["lr"] = self.current_actor_lr
         if self.eps_schedule is not None:
-            self.current_eps = self.eps_schedule.get(self.global_step)
+            self.current_eps = self.eps_schedule.get(step)
         if self.beta_schedule is not None:
             self.current_beta = self.beta_schedule.get(self.global_step)
         if self.option_epsilon_schedule is not None:
             self.current_option_epsilon = self.option_epsilon_schedule.get(
-                self.global_step
+                step
             )
         else:
             self.current_option_epsilon = self.cfg.option_epsilon_start
@@ -685,6 +722,8 @@ class LearnedOptionCriticTrainer:
     ) -> dict:
         if reset_buffer:
             self.buffer.reset()
+        if self.buffer.ptr == 0:
+            self.rollout_epsilon = self.current_option_epsilon
         agents = self.unwrapped.cfg.possible_agents
         steps = (
             self.cfg.horizon
@@ -768,10 +807,12 @@ class LearnedOptionCriticTrainer:
             )
 
             flat_options = self.current_options.reshape(-1)
-            local_option_values = option_values.gather(
-                -1,
-                flat_options.unsqueeze(-1),
-            ).squeeze(-1).view(self.num_envs, self.num_agents)
+            if self.actor.ppo_selector:
+                local_option_values = torch.zeros_like(option_log_probs)
+            else:
+                local_option_values = option_values.gather(
+                    -1, flat_options.unsqueeze(-1),
+                ).squeeze(-1).view(self.num_envs, self.num_agents)
             action_dist = self.actor.selected_action_dist(
                 action_means,
                 action_stds,
@@ -1138,13 +1179,11 @@ class LearnedOptionCriticTrainer:
                 ),
             )
 
-        # AOC learns Q_Omega and derives the manager from those values. There
-        # is deliberately no separate selector policy gradient.
+        # Use the same distribution as rollout, including its exploration schedule.
         option_dist = self.actor.option_dist(
             option_values,
-            epsilon=self.current_option_epsilon,
+            epsilon=self.rollout_epsilon,
         )
-        new_option_logp = option_dist.log_prob(options)
         option_entropy_values = option_dist.entropy()
         boundary_steps = (batch["option_masks"] > 0.5) & loss_mask
         boundary_count = boundary_steps.sum()
@@ -1180,8 +1219,35 @@ class LearnedOptionCriticTrainer:
         effective_options = option_marginal_entropy.exp()
 
         selector_loss = option_values.sum() * 0.0
-        option_approx_kl = option_values.sum() * 0.0
-        behavior_option_logp_error = new_option_logp.sum() * 0.0
+        if self.actor.ppo_selector:
+            # A re-selection of the same ID is still a decision. A hold is not.
+            selector_loss = _stable_trust_region_policy_loss(
+                batch["option_advantages"].detach(),
+                option_dist.log_prob(options),
+                batch["old_option_log_probs"].detach(),
+                current_eps,
+                boundary_steps,
+            )
+        # Compare the same histories at the collection epsilon, not the next
+        # schedule value. A changed winner is diagnostic, not a PPO stop rule.
+        with torch.no_grad():
+            old_dist = reference_actor.option_dist(_reference_option_values, epsilon=self.rollout_epsilon)
+            weight = boundary_steps.float() / boundary_count.clamp_min(1)
+            # At epsilon=0 a winner change has infinite KL. Bound the
+            # diagnostic at machine precision and report flips separately.
+            floor = torch.finfo(option_dist.probs.dtype).tiny
+            log_ratio = old_dist.probs.clamp_min(floor).log() - option_dist.probs.clamp_min(floor).log()
+            option_approx_kl = (weight * (old_dist.probs * log_ratio).sum(-1)).sum()
+            prior = batch["termination_options"].clamp_min(0).unsqueeze(-1)
+            eligible = (batch["termination_valid"] > 0.5) & loss_mask
+            beta_delta = (_termination_logits.gather(-1, prior).sigmoid()
+                          - _reference_termination_logits.gather(-1, prior).sigmoid()).abs().squeeze(-1)
+            mean_beta_change = (beta_delta * eligible).sum() / eligible.sum().clamp_min(1)
+            flip = _reference_option_values.argmax(-1) != option_values.argmax(-1)
+            option_flip_rate = (weight * flip).sum()
+            behavior_option_logp_error = (
+                weight * (old_dist.log_prob(options) - batch["old_option_log_probs"]).abs()
+            ).sum()
 
         action_dist = self.actor.selected_action_dist(
             action_means,
@@ -1341,13 +1407,18 @@ class LearnedOptionCriticTrainer:
             current_eps,
             flat_loss_mask,
         )
-        local_option_value_loss = self._value_loss(
-            selected_local_option_values,
-            batch["old_local_option_values"].reshape(-1),
-            flat_returns,
-            current_eps,
-            flat_loss_mask,
-        )
+        # A fixed-duration manager only chooses at boundaries. Continuing
+        # midway through a hold has a different remaining horizon from starting it.
+        local_mask = boundary_steps.reshape(-1) if self.actor.fixed_option_steps else flat_loss_mask
+        local_option_value_loss = option_values.new_zeros(())
+        if not self.actor.ppo_selector:
+            local_option_value_loss = self._value_loss(
+                selected_local_option_values,
+                batch["old_local_option_values"].reshape(-1),
+                flat_returns,
+                current_eps,
+                local_mask,
+            )
         action_baseline_loss = self._value_loss(
             new_action_baselines,
             batch["old_action_baselines"].reshape(-1),
@@ -1408,7 +1479,7 @@ class LearnedOptionCriticTrainer:
 
         termination_mask = (1.0 - dones) * loss_mask
         termination_count = termination_mask.sum()
-        if termination_count.item() > 0:
+        if not self.actor.fixed_option_steps and termination_count.item() > 0:
             normalizer = getattr(self, "value_normalizer", None)
             termination_scale = normalizer.scale if normalizer is not None else 1.0
             termination_loss = termination_objective(
@@ -1500,6 +1571,8 @@ class LearnedOptionCriticTrainer:
             "termination_high_saturation": termination_high_saturation,
             "action_approx_kl": action_approx_kl,
             "option_approx_kl": option_approx_kl,
+            "option_flip_rate": option_flip_rate,
+            "mean_beta_change": mean_beta_change,
             "behavior_action_logp_error": behavior_action_logp_error,
             "behavior_option_logp_error": behavior_option_logp_error,
         }
@@ -1520,9 +1593,22 @@ class LearnedOptionCriticTrainer:
             values - values.mean()
         ) / (values.std(unbiased=False) + 1e-10)
 
+    def normalize_advantages(self):
+        b = self.buffer
+        b.action_advantages[:b.ptr] = self._normalize(b.action_advantages[:b.ptr])
+        if self.actor.ppo_selector:
+            # Normalize once per mission rollout, not separately per recurrent minibatch.
+            mask = b.option_masks[:b.ptr].bool()
+            advantages = b.option_advantages[:b.ptr]
+            decisions = advantages[mask]
+            advantages.zero_()
+            if decisions.numel():
+                advantages[mask] = self._normalize(decisions) if decisions.numel() > 1 else decisions
+
     def loss_objectives(self, losses):
         """Shared objective construction for single- and multi-mission updates."""
         cfg = self.cfg
+        selector_entropy_coef = self.current_beta if self.actor.ppo_selector else cfg.option_entropy_coef
         terms = {
             "objective_intra_option": cfg.intra_option_coef * losses["intra_option_loss"],
             "objective_selector": cfg.selector_coef * losses["selector_loss"],
@@ -1533,7 +1619,7 @@ class LearnedOptionCriticTrainer:
             "objective_attention_diversity": cfg.attention_diversity_coef * losses["attention_diversity_loss"],
             "objective_attention_temporal": cfg.attention_temporal_coef * losses["attention_temporal_loss"],
             "objective_action_entropy": -self.current_beta * losses["action_entropy"],
-            "objective_option_entropy": -cfg.option_entropy_coef * losses["option_entropy"],
+            "objective_option_entropy": -selector_entropy_coef * losses["option_entropy"],
             "objective_termination_entropy": -cfg.termination_entropy_coef * losses["termination_entropy"],
         }
         critic_loss = (
@@ -1547,9 +1633,7 @@ class LearnedOptionCriticTrainer:
     def update(self) -> dict:
         self._apply_schedules()
         active = self.buffer.ptr
-        self.buffer.action_advantages[:active] = self._normalize(
-            self.buffer.action_advantages[:active]
-        )
+        self.normalize_advantages()
 
         metric_names = (
             "intra_option_loss",
@@ -1579,6 +1663,8 @@ class LearnedOptionCriticTrainer:
             "termination_high_saturation",
             "action_approx_kl",
             "option_approx_kl",
+            "option_flip_rate",
+            "mean_beta_change",
             "behavior_action_logp_error",
             "behavior_option_logp_error",
         )
@@ -1628,7 +1714,7 @@ class LearnedOptionCriticTrainer:
                 )
                 action_kl = losses["action_approx_kl"].item()
                 option_kl = losses["option_approx_kl"].item()
-                policy_kl = max(action_kl, option_kl)
+                policy_kl = action_kl
                 if num_batches == 0:
                     initial_policy_kl = policy_kl
                     if policy_kl > 1e-6:
@@ -1747,7 +1833,7 @@ class LearnedOptionCriticTrainer:
             self.buffer.options[:active].reshape(-1),
             minlength=cfg.num_options,
         ).float()
-        switch_rate = self.buffer.option_masks[:active].mean().item()
+        event_metrics = option_event_metrics(self.buffer)
         active_actions = self.buffer.actions[:active]
         normalized_actions = active_actions.clamp(-3.0, 3.0) / 3.0
         option_stds = self.actor.option_log_stds().detach().exp().mean(dim=-1)
@@ -1767,7 +1853,7 @@ class LearnedOptionCriticTrainer:
                     self.buffer.beta_probs[:active][option_mask].mean().item()
                 )
                 per_option_switch.append(
-                    self.buffer.option_masks[:active][option_mask].mean().item()
+                    (self.buffer.options[:active][option_mask] != option_id).float().mean().item()
                 )
             else:
                 per_option_beta.append(0.0)
@@ -1822,8 +1908,7 @@ class LearnedOptionCriticTrainer:
             "actor_update_fraction": (
                 actor_updates / max(num_batches, 1)
             ),
-            "switch_rate": switch_rate,
-            "mean_option_duration": 1.0 / max(switch_rate, 1e-8),
+            **event_metrics,
             "mean_abs_action": normalized_actions.abs().mean().item(),
             "mean_abs_raw_action": active_actions.abs().mean().item(),
             "action_clipping": (
@@ -1833,6 +1918,7 @@ class LearnedOptionCriticTrainer:
             "option_betas": per_option_beta,
             "option_switch_rates": per_option_switch,
             "option_termination_counts": per_option_termination_count,
+            "executed_options": torch.distributions.Categorical(probs=option_counts).entropy().exp().item(),
             "option_usage": (
                 option_counts
                 / option_counts.sum().clamp_min(1.0)
@@ -2012,7 +2098,8 @@ class LearnedOptionCriticTrainer:
                 "termination_low_saturation"
             ),
             "Update/Termination Prior Loss": "termination_prior_loss",
-            "Update/Effective Options": "effective_options",
+            "Update/Effective Selector Options": "effective_options",
+            "Update/Effective Executed Options": "executed_options",
             "Update/Option Balance Loss": "option_balance_loss",
             "Update/Switch Rate": "switch_rate",
             "Objectives/Actor Total": "actor_objective",
@@ -2079,7 +2166,8 @@ class LearnedOptionCriticTrainer:
             "Policy/Intra-Option Wheel Entropy": "action_entropy",
             "Policy/Option Entropy At Boundaries": "option_entropy",
             "Policy/Option Marginal Entropy": "option_marginal_entropy",
-            "Policy/Effective Options": "effective_options",
+            "Policy/Effective Selector Options": "effective_options",
+            "Policy/Effective Executed Options": "executed_options",
             "Policy/Termination Entropy": "termination_entropy",
             "Policy/Mean Attention": "mean_attention",
             "Policy/Local Option Value Mean": "local_option_value_mean",
@@ -2096,6 +2184,7 @@ class LearnedOptionCriticTrainer:
                 "termination_high_saturation"
             ),
             "Policy/Switch Rate": "switch_rate",
+            "Policy/Termination Event Rate": "termination_event_rate",
             "Policy/Mean Option Duration Decisions": "mean_option_duration",
             "Policy/Mean Absolute Wheel Action": "mean_abs_action",
             "Policy/Mean Absolute Raw Wheel Action": "mean_abs_raw_action",
@@ -2124,6 +2213,8 @@ class LearnedOptionCriticTrainer:
             "Diagnostics/Actor LR Adjustment": "actor_lr_adjustment",
             "Diagnostics/Max Action KL": "max_action_kl",
             "Diagnostics/Max Option KL": "max_option_kl",
+            "Diagnostics/Greedy Option Flip Rate": "option_flip_rate",
+            "Diagnostics/Mean Absolute Beta Change": "mean_beta_change",
             "Diagnostics/Initial Policy KL": "initial_policy_kl",
             "Diagnostics/KL Early Stop": "kl_early_stop",
             "Diagnostics/Actor Updates Applied": "actor_updates",
@@ -2221,22 +2312,24 @@ class LearnedOptionCriticTrainer:
             "trainer_type": "learned_option_critic",
             "option_critic_phase": 2,
             "learned_option_critic_version": self.checkpoint_version,
+            "fixed_option_steps": self.actor.fixed_option_steps,
             "reactive_intra_options": self.cfg.reactive_intra_options,
             "linear_intra_options": self.cfg.linear_intra_options,
             "training_checkpoint_version": self.TRAINING_CHECKPOINT_VERSION,
             "return_bootstrap": "sampled_joint_option_q",
             "termination_peer_context": "next_behavior_options",
             "paper_parity_version": PAPER_PARITY_VERSION,
+            "protocol": training_protocol(self.env, self.cfg),
             "fixed_options": False,
             "learned_options": True,
             "collective_counterfactual": True,
             "attention_options": True,
             "attention_conditioned_outputs": [
-                "local_option_value",
+                "option_selector" if self.actor.ppo_selector else "local_option_value",
                 "intra_option_policy",
                 "termination",
             ],
-            "option_selection": "epsilon_soft_attended_option_values",
+            "option_selection": "categorical_ppo" if self.actor.ppo_selector else "epsilon_soft_attended_option_values",
             "separate_selector_value_heads": False,
             "primitive_action_space": "continuous_wheels",
             "action_distribution": "mlagents_normal",
@@ -2381,6 +2474,7 @@ class LearnedOptionCriticTrainer:
                 "OC2 checkpoint/environment layout mismatch: "
                 f"{mismatches}."
             )
+        check_resume_protocol(checkpoint, self.env, self.cfg)
         self.actor.load_state_dict(checkpoint["actor"])
         self.team_critic.load_state_dict(checkpoint["team_critic"])
         self.action_critic.load_state_dict(checkpoint["action_critic"])
@@ -2392,6 +2486,7 @@ class LearnedOptionCriticTrainer:
         self.global_step = int(checkpoint["global_step"])
         self.update_count = int(checkpoint["update_count"])
         self.actor_lr_scale = float(checkpoint.get("actor_lr_scale", 1.0))
+        self._apply_schedules()
         # Resume periodic work at the first boundary strictly after the
         # restored step. Without this, long-running jobs save and summarize
         # every update while counters catch up from their initial interval.

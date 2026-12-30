@@ -94,6 +94,7 @@ class DirectionalGateEnvCfg(DirectMARLEnvCfg):
     full_policy_observations: bool = False
 
     # ── Simulation ────────────────────────────────────────────────
+    deadline_mode: str = "interrupted"  # Unity compatibility; "terminal" ends the return.
     decimation: int = 1            # physics steps per control step
     episode_length_s: float = 120.0  # 120 s (T=120s in paper)
     sim: SimulationCfg = SimulationCfg(

@@ -81,6 +81,20 @@ class DirectionalGateEnv(DirectMARLEnv):
 
         # Combined list for proximity sensor raycasts
         self.wall_segments = self.arena_wall_segments + self.gate_wall_segments
+        self._sensor_walls = torch.tensor(self.wall_segments, dtype=torch.float32, device=dev)
+        self._zone_centers = self.agent_pos.new_tensor(self._zone_coordinates())
+        self._internal_faces = []
+        for ax, ay, bx, by in self.gate_wall_segments:
+            dx, dy = bx - ax, by - ay
+            length_sq = dx * dx + dy * dy
+            if length_sq > 1e-8:
+                length = math.sqrt(length_sq)
+                self._internal_faces.append((
+                    self.agent_pos.new_tensor((-dy / length, dx / length)),
+                    self.agent_pos.new_tensor((ax, ay)),
+                    self.agent_pos.new_tensor((dx, dy)),
+                    length_sq,
+                ))
 
         # ── Sensor suite ──────────────────────────────────────────
         self.sensors = EpuckSensors(
@@ -370,7 +384,7 @@ class DirectionalGateEnv(DirectMARLEnv):
         prox_vals, prox_value, prox_angle = self.sensors.compute_proximity(
             self.agent_pos,
             self.agent_yaw,
-            obstacle_segments=self.wall_segments,
+            obstacle_segments=self._sensor_walls,
             all_agent_pos=self.agent_pos,
             robot_radius=cfg.robot_radius,
         )
@@ -378,7 +392,7 @@ class DirectionalGateEnv(DirectMARLEnv):
         ztilde, rab_proj, rab_attr_x, rab_attr_y = self.sensors.compute_rab(
             self.agent_pos,
             self.agent_yaw,
-            obstacle_segments=self.wall_segments,
+            obstacle_segments=self._sensor_walls,
         )
         return {
             "prox_vals": prox_vals,
@@ -664,6 +678,8 @@ class DirectionalGateEnv(DirectMARLEnv):
         The walls are at x = ±(corridor_width / 2), spanning
         from gate_south to gate_south + side_wall_length.
         """
+        if not self.gate_wall_segments:
+            return
         cfg = self.cfg
         r = cfg.robot_radius
         hw = cfg.corridor_width / 2.0
@@ -849,6 +865,10 @@ class DirectionalGateEnv(DirectMARLEnv):
     #  Collision resolution
     # ──────────────────────────────────────────────────────────────
 
+    def _zone_coordinates(self):
+        """Static mission geometry used for ground sensors and scoring."""
+        return ()
+
     def _precompute_wall_faces(self):
         """Precompute wall face normals and reference points as tensors.
 
@@ -916,29 +936,7 @@ class DirectionalGateEnv(DirectMARLEnv):
         )
         eps = 1e-8
 
-        for ax, ay, bx, by in self.gate_wall_segments:
-            abx = bx - ax
-            aby = by - ay
-            length_sq = abx * abx + aby * aby
-            if length_sq <= eps:
-                continue
-
-            length = math.sqrt(length_sq)
-            normal = torch.tensor(
-                (-aby / length, abx / length),
-                dtype=self.agent_pos.dtype,
-                device=self.device,
-            )
-            anchor = torch.tensor(
-                (ax, ay),
-                dtype=self.agent_pos.dtype,
-                device=self.device,
-            )
-            tangent = torch.tensor(
-                (abx, aby),
-                dtype=self.agent_pos.dtype,
-                device=self.device,
-            )
+        for normal, anchor, tangent, length_sq in self._internal_faces:
 
             prev_rel = prev_pos - anchor.view(1, 1, 2)
             curr_rel = self.agent_pos - anchor.view(1, 1, 2)
@@ -965,8 +963,6 @@ class DirectionalGateEnv(DirectMARLEnv):
                 & (wall_u >= 0.0)
                 & (wall_u <= 1.0)
             )
-            if not crossed.any():
-                continue
 
             prev_side = torch.sign(prev_signed)
             prev_side = torch.where(prev_side == 0.0, -torch.sign(curr_signed), prev_side)
@@ -993,29 +989,7 @@ class DirectionalGateEnv(DirectMARLEnv):
         )
         eps = 1e-8
 
-        for ax, ay, bx, by in self.gate_wall_segments:
-            abx = bx - ax
-            aby = by - ay
-            length_sq = abx * abx + aby * aby
-            if length_sq <= eps:
-                continue
-
-            length = math.sqrt(length_sq)
-            normal = torch.tensor(
-                (-aby / length, abx / length),
-                dtype=self.agent_pos.dtype,
-                device=self.device,
-            )
-            anchor = torch.tensor(
-                (ax, ay),
-                dtype=self.agent_pos.dtype,
-                device=self.device,
-            )
-            tangent = torch.tensor(
-                (abx, aby),
-                dtype=self.agent_pos.dtype,
-                device=self.device,
-            )
+        for normal, anchor, tangent, length_sq in self._internal_faces:
 
             rel = self.agent_pos - anchor.view(1, 1, 2)
             u = (rel * tangent.view(1, 1, 2)).sum(dim=-1) / length_sq
@@ -1097,8 +1071,6 @@ class DirectionalGateEnv(DirectMARLEnv):
 
         overlap = (min_dist - dist).clamp(min=0) * mask.float()  # (E, N, N)
 
-        if overlap.sum() == 0:
-            return
 
         # Separation direction (i→j)
         nx = dx / (dist + 1e-8)
@@ -1201,8 +1173,13 @@ class DirectionalGateEnv(DirectMARLEnv):
     # ──────────────────────────────────────────────────────────────
 
     def _get_dones(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        """No early termination; episode ends by time limit only."""
+        """A benchmark deadline can end the task or interrupt a continuing task."""
         time_out = self.episode_length_buf >= self.max_episode_length
+        if getattr(self.cfg, "deadline_mode", "interrupted") == "terminal":
+            return (
+                {agent: time_out for agent in self.cfg.possible_agents},
+                {agent: torch.zeros_like(time_out) for agent in self.cfg.possible_agents},
+            )
         if time_out.any():
             terminal_state = self.get_critic_state()
             self.completed_terminal_critic_state[time_out] = terminal_state[time_out]
@@ -1267,10 +1244,32 @@ class DirectionalGateEnv(DirectMARLEnv):
 
         # Vectorized Unity-style spawn rectangle for len(env_ids) envs x N agents.
         n_reset = len(env_ids)
-        self.agent_pos[idx] = self._sample_spawn_positions(n_reset, N)
-        self.agent_yaw[idx] = torch.rand(n_reset, N, device=self.device) * 2 * math.pi - math.pi
+        if not n_reset:
+            return
+        # Evaluation lays out the same scenarios in controller-major order.
+        scenarios = getattr(self, "evaluation_replicas", None) or n_reset
+        if scenarios != n_reset and (n_reset != self.num_envs or n_reset % scenarios):
+            raise ValueError("Matched evaluation requires synchronized, complete scenario batches")
+        positions = self._sample_spawn_positions(scenarios, N)
+        headings = torch.rand(scenarios, N, device=self.device) * 2 * math.pi - math.pi
+        if scenarios != n_reset:
+            positions = positions.repeat(n_reset // scenarios, 1, 1)
+            headings = headings.repeat(n_reset // scenarios, 1)
+        self.agent_pos[idx] = positions
+        self.agent_yaw[idx] = headings
 
-        self._resolve_collisions()
+        # The contact solver operates on the whole batch. A partial reset must
+        # not move a live swarm, even if it still has unresolved contacts.
+        if n_reset == self.num_envs:
+            self._resolve_collisions()
+        else:
+            original = self.agent_pos
+            self.agent_pos = original.clone()
+            self._resolve_collisions()
+            original[idx] = self.agent_pos[idx]
+            self.agent_pos = original
+        self._cached_left_vel[idx] = 0.0
+        self._cached_right_vel[idx] = 0.0
 
         # Reset ground-color tracking for crossing detection
         reset_color = self._ground_color(self.agent_pos[idx])[:, :, 0]  # (len(idx), N)

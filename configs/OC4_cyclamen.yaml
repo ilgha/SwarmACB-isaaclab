@@ -1,0 +1,29 @@
+# Fresh managers, six shared recurrent options. Defaults are pilot values.
+oc4:
+  name: OC4_cyclamen
+  option_selector: epsilon_soft  # Override with --option-selector ppo for OC4-PPO.
+  library_architecture: recurrent
+  missions:
+    DirGate: OC2_DirGate_cyclamen.yaml
+    XOR: OC2_XOR_cyclamen.yaml
+    Homing: OC2_Homing_cyclamen.yaml
+    Foraging: OC2_Foraging_cyclamen.yaml
+    Sheltering: OC2_Sheltering_cyclamen.yaml
+  steps_per_mission: 120000000
+  num_envs_per_mission: 2
+  rollout_steps: 500
+  checkpoint_rounds: 10
+  keep_checkpoints: 3
+  worker_threads: 2
+  worker_timeout_s: 1800
+  meta:
+    warmup_rounds: 200
+    joint_rounds: 800
+    archive_rounds: 100
+    fixed_option_steps: 0  # 0 learns termination; 10 reselects every 5 s
+  learning:
+    value_normalization: popart
+    popart_beta: 0.01
+    popart_min_scale: 1.0
+    gradient_clipping: separate
+    gradient_diagnostics_interval: 10

@@ -27,8 +27,8 @@ from torch.utils.tensorboard import SummaryWriter
 from .option_critic_buffer import FixedOptionRolloutBuffer
 from .option_critic_networks import FixedOptionManager
 from .poca_networks import POCACritic
-from .poca_trainer import PolynomialDecay, trust_region_value_loss
-from .network_config import PAPER_PARITY_VERSION
+from .poca_trainer import PolynomialDecay, option_event_metrics, trust_region_value_loss
+from .network_config import PAPER_PARITY_VERSION, check_resume_protocol, training_protocol
 
 
 @dataclass
@@ -104,6 +104,7 @@ class FixedOptionCriticTrainer:
 
     def __init__(self, env, cfg: FixedOptionCriticConfig | None = None):
         self.env = env
+        self.batched_lstm = False
         self.cfg = cfg or FixedOptionCriticConfig()
         self.unwrapped = env.unwrapped
         self.device = self.unwrapped.device
@@ -469,6 +470,7 @@ class FixedOptionCriticTrainer:
                 options=self.current_options,
                 option_log_probs=option_logp,
                 option_masks=option_mask,
+                termination_options=termination_options.masked_fill(force_new, -1),
                 beta_probs=beta_probs,
                 reward=accumulated_reward * self.reward_strength,
                 done=last_done,
@@ -565,18 +567,22 @@ class FixedOptionCriticTrainer:
         c0 = batch["memory_c"].unsqueeze(0).detach()
         state = (h0, c0)
 
-        option_logits = []
-        for t in range(L):
-            opt_logits_t, _term_logits_t, state = self.manager.step(
-                obs[:, t],
-                state,
-            )
-            option_logits.append(opt_logits_t)
-            if t < L - 1:
-                keep = (1.0 - dones[:, t]).view(1, B, 1)
-                state = (state[0] * keep, state[1] * keep)
+        # The sampler splits at every reset. Only masked padding can follow a terminal.
+        if self.batched_lstm:
+            option_logits, _, _ = self.manager.forward_sequence(obs, state)
+        else:
+            option_logits = []
+            for t in range(L):
+                opt_logits_t, _term_logits_t, state = self.manager.step(
+                    obs[:, t],
+                    state,
+                )
+                option_logits.append(opt_logits_t)
+                if t < L - 1:
+                    keep = (1.0 - dones[:, t]).view(1, B, 1)
+                    state = (state[0] * keep, state[1] * keep)
 
-        option_logits = torch.stack(option_logits, dim=1)
+            option_logits = torch.stack(option_logits, dim=1)
         opt_dist = Categorical(logits=option_logits.reshape(B * L, self.cfg.num_options))
         new_logp = opt_dist.log_prob(options.reshape(-1)).view(B, L)
         option_entropy_values = opt_dist.entropy().view(B, L)
@@ -820,12 +826,13 @@ class FixedOptionCriticTrainer:
             "lr": self.current_lr,
             "eps": self.current_eps,
             "beta": self.current_beta,
-            "switch_rate": self.buffer.option_masks[:active].mean().item(),
+            **option_event_metrics(self.buffer),
             "option_usage": option_usage,
         }
 
     def train(self):
         start_time = time.time()
+        start_step = self.global_step
         obs_dict, _ = self.env.reset()
         self.current_options.fill_(-1)
         self.manager_memory_h.zero_()
@@ -884,7 +891,7 @@ class FixedOptionCriticTrainer:
 
             step_delta = self.global_step - prev_step
             elapsed = time.time() - start_time
-            sps = self.global_step / elapsed if elapsed > 0 else 0
+            sps = (self.global_step - start_step) / elapsed if elapsed > 0 else 0
             remaining_bar = max(0, self.cfg.total_timesteps - pbar.n)
             pbar.update(min(step_delta, remaining_bar))
             pbar.set_postfix(
@@ -914,6 +921,8 @@ class FixedOptionCriticTrainer:
                 self.writer.add_scalar("Policy/Mean Termination Probability", metrics["mean_beta"], s)
                 self.writer.add_scalar("Policy/Mean Option Advantage", metrics["mean_option_advantage"], s)
                 self.writer.add_scalar("Policy/Switch Rate", metrics["switch_rate"], s)
+                self.writer.add_scalar("Policy/Termination Event Rate", metrics["termination_event_rate"], s)
+                self.writer.add_scalar("Policy/Mean Option Duration Decisions", metrics["mean_option_duration"], s)
                 self.writer.add_scalar("Policy/Learning Rate", metrics["lr"], s)
                 self.writer.add_scalar("Policy/Epsilon", metrics["eps"], s)
                 self.writer.add_scalar("Policy/Beta", metrics["beta"], s)
@@ -951,8 +960,8 @@ class FixedOptionCriticTrainer:
         self.save_checkpoint(ckpt_dir / "option_critic_final.pt")
         elapsed = time.time() - start_time
         print(
-            f"[FixedOC] Done - {self.global_step:,} steps in {elapsed:.0f}s "
-            f"({self.global_step / elapsed:.0f} SPS)"
+            f"[FixedOC] Done - {self.global_step - start_step:,} new steps in {elapsed:.0f}s "
+            f"({(self.global_step - start_step) / elapsed:.0f} SPS)"
         )
 
     def save_checkpoint(self, path):
@@ -963,6 +972,7 @@ class FixedOptionCriticTrainer:
             "return_bootstrap": "sampled_joint_option_q",
             "termination_peer_context": "next_behavior_options",
             "paper_parity_version": PAPER_PARITY_VERSION,
+            "protocol": training_protocol(self.env, self.cfg),
             "fixed_options": True,
             "collective_counterfactual": True,
             "variant": self.variant,
@@ -1011,6 +1021,7 @@ class FixedOptionCriticTrainer:
                 f"checkpoint with the parity-v{PAPER_PARITY_VERSION} trainer. "
                 "Use it only for legacy evaluation and start training fresh."
             )
+        check_resume_protocol(ckpt, self.env, self.cfg)
         try:
             self.manager.load_state_dict(ckpt["manager"])
             self.critic.load_state_dict(ckpt["critic"])
@@ -1022,6 +1033,10 @@ class FixedOptionCriticTrainer:
                 "must start fresh."
             ) from exc
         self.global_step = ckpt["global_step"]
+        if self.cfg.summary_freq > 0:
+            self._next_summary_step = (self.global_step // self.cfg.summary_freq + 1) * self.cfg.summary_freq
+        if self.cfg.checkpoint_interval > 0:
+            self._next_checkpoint_step = (self.global_step // self.cfg.checkpoint_interval + 1) * self.cfg.checkpoint_interval
         self.update_count = ckpt["update_count"]
         print(f"[FixedOC] Loaded <- {path}  (step {self.global_step})")
 

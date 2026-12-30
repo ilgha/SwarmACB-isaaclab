@@ -133,7 +133,7 @@ def checkpoint_memory_size(checkpoint: dict, default: int = 128) -> int:
 class LinearEncoder(nn.Module):
     """MLP encoder matching ML-Agents LinearEncoder.
 
-    Uses Swish activation (NOT ELU) and configurable weight init.
+    Uses Swish by default and configurable weight initialization.
     Default init is KaimingHeNormal (matching ML-Agents default).
     """
 
@@ -144,18 +144,19 @@ class LinearEncoder(nn.Module):
         hidden_size: int,
         kernel_init: str = "kaiming_normal",
         kernel_gain: float = 1.0,
+        activation: type[nn.Module] = Swish,
     ):
         super().__init__()
         layers: list[nn.Module] = [
             _linear_layer(input_size, hidden_size,
                           kernel_init=kernel_init, kernel_gain=kernel_gain),
-            Swish(),
+            activation(),
         ]
         for _ in range(num_layers - 1):
             layers += [
                 _linear_layer(hidden_size, hidden_size,
                               kernel_init=kernel_init, kernel_gain=kernel_gain),
-                Swish(),
+                activation(),
             ]
         self.net = nn.Sequential(*layers)
 
@@ -531,6 +532,7 @@ class POCACritic(nn.Module):
         num_heads: int = 4,
         num_layers: int = 2,
         memory_size: int = 0,
+        paper_profile: bool = False,
     ):
         super().__init__()
         self.state_dim = state_dim
@@ -554,6 +556,7 @@ class POCACritic(nn.Module):
         self.linear_encoder = LinearEncoder(
             h_size, num_layers, h_size,
             kernel_init="kaiming_normal", kernel_gain=t_fixup_gain,
+            activation=nn.ReLU if paper_profile else Swish,
         )
 
         if self.memory_size > 0:
@@ -578,10 +581,10 @@ class POCACritic(nn.Module):
 
     def _norm_agent_count(self, n: int, B: int, device: torch.device) -> torch.Tensor:
         """Normalize agent count to [-1, +1] matching ML-Agents."""
-        if n > self._current_max_agents.item():
-            self._current_max_agents.data.fill_(float(n))
-        val = n * 2.0 / self._current_max_agents.item() - 1.0
-        return torch.full((B, 1), val, device=device)
+        self._current_max_agents.clamp_min_(float(n))
+        # Match Python's double arithmetic without two GPU-to-host reads per pass.
+        val = n * 2.0 / self._current_max_agents.double() - 1.0
+        return val.float().expand(B, 1)
 
     def initial_state(
         self,
@@ -806,10 +809,10 @@ class POCACritic(nn.Module):
         focal_agent_ids = focal_agent_ids.long()
         self_state = all_states[rows, focal_agent_ids]
 
-        mask = torch.ones(B, N, dtype=torch.bool, device=all_states.device)
-        mask[rows, focal_agent_ids] = False
-        other_states = all_states[mask].view(B, N - 1, self.state_dim)
-        other_actions = all_actions[mask].view(B, N - 1, self.act_dim)
+        peers = torch.arange(N - 1, device=all_states.device)
+        peers = peers + (peers >= focal_agent_ids[:, None])
+        other_states = all_states[rows[:, None], peers]
+        other_actions = all_actions[rows[:, None], peers]
         return self.baseline(
             self_state,
             other_states,
@@ -849,22 +852,11 @@ class POCACritic(nn.Module):
         # For agent i's baseline:
         #   entity 0 = obs_emb[:, i]  (obs-only)
         #   entities 1..N-1 = obs_act_emb[:, other_indices]
-        # We build this for ALL i simultaneously by repeating and masking.
-
-        # Expand obs_emb for the "self" slot: (B, N, 1, h) — agent i's state embedding
-        self_ent = obs_emb.unsqueeze(2)                            # (B, N, 1, h)
-
-        # Build "others" obs_act_emb for each agent i:
-        # For each i, we need all j != i. We can construct this with a rolled gather.
-        # Create index for "others": for agent i, others = [0..i-1, i+1..N-1]
-        # Efficient: tile obs_act_emb to (B, N, N, h), then remove diagonal
-        tiled = obs_act_emb.unsqueeze(1).expand(B, N, N, self.h_size)  # (B, N, N, h)
-        # Mask to remove self (diagonal)
-        mask = ~torch.eye(N, dtype=torch.bool, device=all_states.device)  # (N, N)
-        # Gather others: (B, N, N-1, h)
-        others_ent = tiled[:, :, :, :].reshape(B * N, N, self.h_size)
-        mask_flat = mask.unsqueeze(0).expand(B, -1, -1).reshape(B * N, N)
-        others_flat = others_ent[mask_flat].reshape(B, N, N - 1, self.h_size)
+        # Static-size gather skips each focal agent in order without nonzero() or tiling.
+        self_ent = obs_emb.unsqueeze(2)
+        peers = torch.arange(N - 1, device=all_states.device)
+        peers = peers + (peers >= torch.arange(N, device=all_states.device)[:, None])
+        others_flat = obs_act_emb[:, peers]
 
         # Concatenate self + others: (B, N, N, h)
         entities = torch.cat([self_ent, others_flat], dim=2)       # (B, N, N, h)

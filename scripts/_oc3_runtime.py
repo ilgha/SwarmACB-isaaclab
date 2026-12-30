@@ -47,7 +47,7 @@ def worker_kit_args(threads):
     return " ".join(f"--{key}={threads}" for key in KIT_THREAD_SETTINGS)
 
 
-def log_thread_resources(log):
+def log_thread_resources(log, tag="OC3"):
     """Best-effort Linux diagnostics; never raise or change resource limits."""
     if sys.platform != "linux":
         return
@@ -56,9 +56,9 @@ def log_thread_resources(log):
         limits = resource.getrlimit(resource.RLIMIT_NPROC)
         with open("/proc/self/status", encoding="utf-8") as stream:
             status = " ".join(line.strip() for line in stream if line.startswith(("Threads:", "VmRSS:")))
-        log.write(f"[OC3] Process resources: {status}; RLIMIT_NPROC soft/hard={limits}\n")
+        log.write(f"[{tag}] Process resources: {status}; RLIMIT_NPROC soft/hard={limits}\n")
     except (OSError, ValueError) as error:
-        log.write(f"[OC3] Process resource diagnostics unavailable: {error}\n")
+        log.write(f"[{tag}] Process resource diagnostics unavailable: {error}\n")
 
 
 def agents_module(name):
@@ -96,20 +96,30 @@ def log_tail(path, max_bytes=32768, max_lines=160):
         return f"(worker log unavailable: {error})"
 
 
+def redirect_worker_output(log):
+    """Redirect native and Python output for the lifetime of this child only."""
+    os.dup2(log.fileno(), 1)
+    os.dup2(log.fileno(), 2)
+    # AppLauncher restores sys.__stdout__. On Windows the original console
+    # wrapper cannot write to a file after dup2, even though fd 1 is valid.
+    sys.stdout = sys.__stdout__ = log
+    sys.stderr = sys.__stderr__ = log
+
+
 def worker_main(connection, spec, library_state, frozen, device, threads, log_path):
     app = env = trainer = None
+    meta = spec.get("meta")
+    tag = "OC4" if meta else "OC3"
     try:
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         log = open(log_path, "a", encoding="utf-8", buffering=1)
-        os.dup2(log.fileno(), 1)
-        os.dup2(log.fileno(), 2)
-        sys.stdout = sys.stderr = log
+        redirect_worker_output(log)
         import faulthandler
         faulthandler.enable(file=log, all_threads=True)
-        log.write(f"[OC3] {spec['name']}: worker pid={os.getpid()} starting on {device}\n")
-        log.write(f"[OC3] Native pool budget={threads} per pool; "
+        log.write(f"[{tag}] {spec['name']}: worker pid={os.getpid()} starting on {device}\n")
+        log.write(f"[{tag}] Native pool budget={threads} per pool; "
                   f"environment={{{', '.join(f'{key}={os.environ.get(key)}' for key in THREAD_ENV_VARS)}}}\n")
-        log_thread_resources(log)
+        log_thread_resources(log, tag)
         import argparse
         import random
         import numpy as np
@@ -119,16 +129,16 @@ def worker_main(connection, spec, library_state, frozen, device, threads, log_pa
         from isaaclab.app import AppLauncher
         from _isaac_launch import apply_windows_kit_defaults
         args = argparse.Namespace(headless=True, device=device, kit_args=worker_kit_args(threads))
-        apply_windows_kit_defaults(args, "OC3")
-        log.write(f"[OC3] {spec['name']}: launching Isaac AppLauncher\n")
+        apply_windows_kit_defaults(args, tag)
+        log.write(f"[{tag}] {spec['name']}: launching Isaac AppLauncher\n")
         launcher = AppLauncher(args)
         app = launcher.app
         import carb
         settings = carb.settings.get_settings()
-        log.write(f"[OC3] Active Kit thread settings: "
+        log.write(f"[{tag}] Active Kit thread settings: "
                   f"{ {key: settings.get(key) for key in KIT_THREAD_SETTINGS} }\n")
-        log_thread_resources(log)
-        log.write(f"[OC3] {spec['name']}: Isaac app ready; registering tasks\n")
+        log_thread_resources(log, tag)
+        log.write(f"[{tag}] {spec['name']}: Isaac app ready; registering tasks\n")
         import gymnasium as gym
         sys.path.insert(0, str(ROOT / "source/SwarmACB_isaac"))
         import SwarmACB_isaac.tasks  # noqa: F401
@@ -155,24 +165,28 @@ def worker_main(connection, spec, library_state, frozen, device, threads, log_pa
                 setattr(env_cfg, key, value)
             else:
                 raise ValueError(f"Unknown environment setting {key}")
-        log.write(f"[OC3] {spec['name']}: creating environment {spec['task']}\n")
+        log.write(f"[{tag}] {spec['name']}: creating environment {spec['task']}\n")
         env = gym.make(spec["task"], cfg=env_cfg)
-        log.write(f"[OC3] {spec['name']}: environment ready; creating trainer\n")
-        trainer = training.LearnedOptionCriticTrainer(env, cfg)
+        if spec.get("fast_env"):
+            from _fast_env import FastTrainingEnv
+            env = FastTrainingEnv(env)
+        log.write(f"[{tag}] {spec['name']}: environment ready; creating trainer\n")
+        trainer = training.LearnedOptionCriticTrainer(
+            env, cfg, private_manager=bool(meta), fixed_option_steps=meta["fixed_option_steps"] if meta else 0,
+        )
         if trainer.num_agents != 20:
-            raise ValueError("OC3 benchmark collection expects 20 robots per environment")
+            raise ValueError(f"{tag} benchmark collection expects 20 robots per environment")
         steps = env.unwrapped.max_episode_length
-        if steps % cfg.decision_period:
-            raise ValueError("Episode length must be divisible by the action decision period")
-        learner = multi.MissionLearner(trainer, library_state, frozen, spec.get("learning"))
-        log.write(f"[OC3] {spec['name']} ready on {device}\n")
-        log_thread_resources(log)
+        agents_module("network_config").validate_episode_clock(steps, cfg.decision_period, env_cfg.deadline_mode)
+        learner = multi.MissionLearner(trainer, library_state, frozen, spec.get("learning"), meta)
+        log.write(f"[{tag}] {spec['name']} ready on {device}\n")
+        log_thread_resources(log, tag)
         send(connection, {"ready": True})
         while True:
             request = receive(connection)
             command = request.pop("command")
             if command in ("collect", "finish", "restore", "export", "close"):
-                log.write(f"[OC3] {spec['name']}: {command}\n")
+                log.write(f"[{tag}] {spec['name']}: {command}\n")
             if command == "close":
                 break
             if command == "collect":
@@ -196,11 +210,12 @@ def worker_main(connection, spec, library_state, frozen, device, threads, log_pa
             send(connection, {"result": result})
     except BaseException:
         error = traceback.format_exc()
-        print(error, flush=True)
+        # A logging failure must not hide the original error from the parent.
         try:
             send(connection, {"error": error})
         except (OSError, EOFError):
             pass
+        print(error, file=sys.__stderr__, flush=True)
     finally:
         if trainer is not None:
             trainer.writer.close()
@@ -221,7 +236,7 @@ class Worker:
         self.process = context.Process(
             target=worker_main,
             args=(child, spec, library_state, frozen, device, threads, self.log_path),
-            name=f"OC3-{self.name}",
+            name=f"{'OC4' if spec.get('meta') else 'OC3'}-{self.name}",
         )
         try:
             with worker_thread_environment(threads):

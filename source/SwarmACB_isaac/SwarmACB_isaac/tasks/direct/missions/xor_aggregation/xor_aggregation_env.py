@@ -107,11 +107,12 @@ class XorAggregationEnv(DirectionalGateEnv):
                 orientation=(math.cos(seg_angle / 2), 0.0, 0.0, math.sin(seg_angle / 2)),
             )
 
+    def _zone_coordinates(self):
+        return self.cfg.target_centers
+
     def _target_membership(self, pos: torch.Tensor) -> torch.Tensor:
         """Return mask (E, N, 2) for membership in the two black targets."""
-        centers = torch.tensor(
-            self.cfg.target_centers, dtype=pos.dtype, device=pos.device,
-        )
+        centers = self._zone_centers
         diff = pos.unsqueeze(2) - centers.view(1, 1, 2, 2)
         dist_sq = (diff * diff).sum(dim=-1)
         return dist_sq <= self.cfg.target_radius ** 2

@@ -123,6 +123,34 @@ class TrainerTests(unittest.TestCase):
         self.trainer = TRAINING.FixedOptionCriticTrainer(FixedAutoResetEnv(), cfg)
         self.addCleanup(self.trainer.writer.close)
 
+    def test_batched_recurrent_losses_and_gradients(self):
+        poca = importlib.import_module("swarmacb_oc2_validation.poca_trainer")
+        cfg = poca.POCAConfig(
+            recurrent=True, hidden_dim=32, critic_hidden_dim=32, memory_size=16,
+            decision_period=1, horizon=6, sequence_length=4, mini_batch_size=160,
+            log_dir=str(Path(self.temp.name) / "poca"),
+        )
+        env = FixedAutoResetEnv()
+        env.max_episode_length = 3
+        classic = poca.POCATrainer(env, cfg)
+        self.addCleanup(classic.writer.close)
+        for trainer, actor, loss_fn in (
+            (classic, classic.actor, classic._compute_recurrent_losses),
+            (self.trainer, self.trainer.manager, self.trainer._compute_sequence_losses),
+        ):
+            trainer.collect_rollout(trainer.env.reset()[0], rollout_steps=6)
+            batch = next(trainer.buffer.get_sequence_batches(4, 160))
+            mask = batch["loss_mask"].bool()
+            self.assertFalse(mask.all())
+            self.assertFalse((batch["dones"][:, :-1].bool() & mask[:, 1:]).any())
+            results = []
+            for batched in (False, True):
+                trainer.batched_lstm = batched
+                losses = loss_fn(batch, 0.2)
+                grads = torch.autograd.grad(sum(losses), tuple(actor.parameters()))
+                results.append((losses, grads))
+            torch.testing.assert_close(*results, atol=1e-6, rtol=1e-5)
+
     def test_actual_arrivals_replace_cutoff_sample_without_crossing_resets(self):
         trainer = self.trainer
         obs = trainer.collect_rollout(trainer.env.reset()[0], rollout_steps=2)
@@ -230,6 +258,16 @@ class TrainerTests(unittest.TestCase):
             batch["dones"].fill_(1)
             terminal_losses = trainer._compute_sequence_losses(batch, trainer.current_eps)
             self.assertEqual(terminal_losses[4].item(), 0)
+
+    def test_resume_schedules_next_intervals_after_restored_step(self):
+        trainer = self.trainer
+        trainer.cfg.checkpoint_interval, trainer.cfg.summary_freq = 100, 60
+        trainer.global_step = 600
+        path = Path(self.temp.name) / "resume.pt"
+        trainer.save_checkpoint(path)
+        trainer.load_checkpoint(path)
+        self.assertEqual(trainer._next_summary_step, 660)
+        self.assertEqual(trainer._next_checkpoint_step, 700)
 
     def test_real_update_checkpoint_roundtrip_and_legacy_rejection(self):
         trainer = self.trainer

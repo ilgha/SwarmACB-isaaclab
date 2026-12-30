@@ -103,8 +103,11 @@ class ShelteringEnv(DirectionalGateEnv):
         )
         li_cfg.func("/World/Arena/LightIndicator", li_cfg, translation=(lx, ly, 0.04))
 
+    def _zone_coordinates(self):
+        return self.cfg.black_area_centers
+
     def _black_membership(self, pos: torch.Tensor) -> torch.Tensor:
-        centers = torch.tensor(self.cfg.black_area_centers, dtype=pos.dtype, device=pos.device)
+        centers = self._zone_centers
         diff = pos.unsqueeze(2) - centers.view(1, 1, 2, 2)
         return (diff * diff).sum(dim=-1) <= self.cfg.black_area_radius ** 2
 

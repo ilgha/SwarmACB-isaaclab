@@ -16,7 +16,7 @@ Usage:
 
     # Resume from checkpoint
     python scripts/train.py --config configs/DirGate_dandelion.yaml \
-        --checkpoint checkpoints/DirGate_dandelion/poca_1000000.pt
+        --checkpoint checkpoints/DirGate_dandelion_p6/poca_1000000.pt
 """
 
 from __future__ import annotations
@@ -28,6 +28,9 @@ from isaaclab.app import AppLauncher
 from _isaac_launch import apply_windows_kit_defaults
 
 parser = argparse.ArgumentParser(description="SwarmACB Training")
+parser.add_argument("--fast-env", action="store_true", help="Replay headless kinematic ticks on CUDA")
+parser.add_argument("--batched-lstm", action="store_true",
+                    help="Use sequence-level LSTM updates for Cyclamen and OC1 (possible rounding differences)")
 
 # ── Config file (primary) ────────────────────────────────────────
 parser.add_argument("--config", type=str, default=None,
@@ -47,10 +50,14 @@ parser.add_argument("--total_timesteps", type=int, default=None,
                     help="Override total training timesteps")
 parser.add_argument("--decision_period", type=int, default=None,
                     help="Decision period override")
+parser.add_argument("--deadline-mode", choices=("interrupted", "terminal"),
+                    help="Bootstrap at the deadline (Unity) or end the finite-horizon return")
 parser.add_argument("--hidden_dim", type=int, default=None,
                     help="Hidden dim override")
 parser.add_argument("--num_layers", type=int, default=None,
                     help="Number of hidden layers override")
+parser.add_argument("--critic-profile", choices=("unity", "paper"),
+                    help="POCA only: inherited Unity critic or fixed feedforward paper critic")
 parser.add_argument("--log_dir", type=str, default=None,
                     help="TensorBoard log directory override")
 parser.add_argument("--checkpoint_dir", type=str, default=None,
@@ -78,6 +85,7 @@ import torch
 
 # Trigger task registration
 import SwarmACB_isaac.tasks  # noqa: F401
+from SwarmACB_isaac.tasks.direct.agents.network_config import PAPER_PARITY_VERSION, validate_episode_clock
 
 from SwarmACB_isaac.tasks.direct.agents.poca_trainer import (
     POCATrainer, POCAConfig,
@@ -151,7 +159,24 @@ def main():
         cfg.seed = args.seed
     if args.num_envs is not None:
         env_overrides["num_envs"] = args.num_envs
-    task_id = args.task or env_overrides.pop("task", None) or "SwarmACB-DirectionalGate-v0"
+    configured_task = env_overrides.pop("task", None)
+    task_id = args.task or configured_task or "SwarmACB-DirectionalGate-v0"
+    if args.deadline_mode:
+        env_overrides["deadline_mode"] = args.deadline_mode
+    suffix = f"_p{PAPER_PARITY_VERSION}"
+    if args.critic_profile:
+        if getattr(cfg, "trainer_type", "poca") != "poca":
+            raise ValueError("--critic-profile is only supported for POCA")
+        cfg.critic_profile = args.critic_profile
+    if getattr(cfg, "critic_profile", None) == "paper":
+        cfg.critic_hidden_dim, cfg.critic_num_layers, cfg.critic_num_heads = 128, 2, 4
+        suffix += "_paper"
+    if env_overrides.get("deadline_mode") == "terminal":
+        suffix += "_terminal"
+    if args.log_dir is None:
+        cfg.log_dir += suffix
+    if args.checkpoint_dir is None:
+        cfg.checkpoint_dir += suffix
 
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -186,6 +211,10 @@ def main():
 
     # ── Create environment ────────────────────────────────────────
     env = gym.make(task_id, cfg=env_cfg)
+    if args.fast_env:
+        from _fast_env import FastTrainingEnv
+        env = FastTrainingEnv(env)
+    validate_episode_clock(env.unwrapped.max_episode_length, cfg.decision_period, env_cfg.deadline_mode)
 
     # ── Create trainer and run ────────────────────────────────────
     if trainer_type == "learned_option_critic":
@@ -197,6 +226,11 @@ def main():
     else:
         raise ValueError(f"Unsupported trainer_type: {trainer_type}")
 
+    if args.batched_lstm and variant == "cyclamen" and trainer_type in ("poca", "option_critic"):
+        trainer.batched_lstm = True
+        print("[Train] Batched recurrent updates enabled.")
+    trainer.writer.add_text("Runtime/Acceleration", f"fast_env={args.fast_env}, "
+                            f"batched_lstm={getattr(trainer, 'batched_lstm', False)}")
     if args.checkpoint:
         trainer.load_checkpoint(args.checkpoint)
 

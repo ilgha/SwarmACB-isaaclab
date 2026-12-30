@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 from .learned_option_critic_networks import LearnedOptionActor
+from .network_config import PAPER_PARITY_VERSION
 
 
 LIBRARY_MODULES = (
@@ -22,7 +23,12 @@ RECURRENT_LIBRARY_MODULES = (
     "manager_encoder", "manager_lstm", *LIBRARY_MODULES,
     "option_lstm", "option_output_encoder",
 )
+META_LIBRARY_MODULES = (
+    "mask_encoder", "mask_lstm", *LIBRARY_MODULES,
+    "option_lstm", "option_output_encoder",
+)
 OBSERVATION_CONTRACT = {
+    "paper_parity_version": PAPER_PARITY_VERSION,
     "channels": 24,
     "order": "8_proximity,8_light,3_ground,ztilde,4_rab",
     "preprocessing": "environment_full_policy_observations_v1",
@@ -31,7 +37,7 @@ OBSERVATION_CONTRACT = {
 }
 
 
-def make_actor(cfg):
+def make_actor(cfg, *, private_manager=False, fixed_option_steps=0):
     return LearnedOptionActor(
         obs_dim=24, act_dim=2, num_options=cfg.num_options,
         hidden=cfg.hidden_dim, num_layers=cfg.num_layers,
@@ -41,7 +47,9 @@ def make_actor(cfg):
         initial_termination_probability=cfg.initial_termination_probability,
         initial_log_std=cfg.initial_log_std,
         reactive_intra_options=cfg.reactive_intra_options, linear_intra_options=False,
-        separate_selector=False, epsilon_greedy_selector=True, squash_actions=False,
+        private_manager=private_manager, fixed_option_steps=fixed_option_steps,
+        separate_selector=False, epsilon_greedy_selector=not cfg.ppo_selector, squash_actions=False,
+        option_selector_temperature=cfg.option_selector_temperature,
     )
 
 
@@ -58,6 +66,9 @@ class SharedOptionLibrary(nn.Module):
             raise ValueError("OC3 supports full OC2 or OC2-mini, not nano")
         self.architecture = "reactive" if actor.reactive_intra_options else "recurrent"
         modules = LIBRARY_MODULES if actor.reactive_intra_options else RECURRENT_LIBRARY_MODULES
+        if actor.private_manager:
+            self.architecture = "recurrent_private_manager"
+            modules = META_LIBRARY_MODULES
         self.library_names = (*modules, "log_std")
         for name in modules:
             setattr(self, name, copy.deepcopy(getattr(actor, name)))
@@ -65,6 +76,8 @@ class SharedOptionLibrary(nn.Module):
 
     def bind(self, actor: LearnedOptionActor):
         expected = "reactive" if actor.reactive_intra_options else "recurrent"
+        if actor.private_manager:
+            expected = "recurrent_private_manager"
         if expected != self.architecture:
             raise ValueError("Library and actor architectures differ")
         for name in self.library_names:

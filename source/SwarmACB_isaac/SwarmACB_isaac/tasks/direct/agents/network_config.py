@@ -5,10 +5,57 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import os
+from pathlib import Path
+import subprocess
 from typing import Any, Mapping
 
 
-PAPER_PARITY_VERSION = 5
+PAPER_PARITY_VERSION = 6
+
+
+def validate_episode_clock(steps: int, period: int, deadline_mode: str) -> None:
+    if deadline_mode not in ("interrupted", "terminal"):
+        raise ValueError("deadline_mode must be interrupted or terminal")
+    if type(period) is not int or period <= 0 or steps <= 0 or steps % period:
+        raise ValueError("Episode length must be divisible by a positive integer decision period")
+
+
+@lru_cache(maxsize=1)
+def source_revision() -> str | None:
+    if os.environ.get("SWARM_REVISION"):
+        return os.environ["SWARM_REVISION"]
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def training_protocol(env, cfg) -> dict:
+    """Keep resume and evaluation tied to the task and clock actually used."""
+    spec = getattr(env, "spec", None)
+    return {
+        "task": getattr(spec, "id", None),
+        "revision": source_revision(),
+        "episode_length_s": getattr(env.unwrapped.cfg, "episode_length_s", None),
+        "deadline_mode": getattr(env.unwrapped.cfg, "deadline_mode", "interrupted"),
+        "decision_period": cfg.decision_period,
+        "total_timesteps": cfg.total_timesteps,
+        "critic_profile": getattr(cfg, "critic_profile", None),
+    }
+
+
+def check_resume_protocol(checkpoint, env, cfg) -> None:
+    expected = training_protocol(env, cfg)
+    actual = checkpoint.get("protocol", {})
+    # Extending the training budget is allowed, but don't change the experiment.
+    for key in ("task", "episode_length_s", "deadline_mode", "decision_period", "critic_profile"):
+        if actual.get(key) != expected[key]:
+            raise ValueError(f"Checkpoint {key} mismatch: {actual.get(key)!r} vs {expected[key]!r}")
 
 
 def apply_network_settings(
