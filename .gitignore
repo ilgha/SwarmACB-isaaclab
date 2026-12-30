@@ -45,8 +45,15 @@ docker/.container.cfg
 **/.neptune/*
 **/checkpoints/*
 **/lyra_runs/*
+/analysis/
+/checkpoints_old/
+/runs_old/
 docker/artifacts/
 *.tmp
+
+# Local research references
+/_unity_reference/
+/option critic papers/
 
 # Doc Outputs
 **/docs/_build/*
